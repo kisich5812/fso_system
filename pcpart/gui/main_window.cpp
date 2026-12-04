@@ -226,7 +226,7 @@ void MainWindow::buildUi() {
     auto* sidebar = new QVBoxLayout(side);
     sidebar->setContentsMargins(20, 26, 20, 20);
     sidebar->setSpacing(12);
-    sidebar->addWidget(label(QStringLiteral("OPTO / LINK"), "brand"));
+    sidebar->addWidget(label(QStringLiteral("FSO"), "brand"));
     sidebar->addWidget(label(QStringLiteral("Оптическая станция"), "aside"));
     sidebar->addSpacing(10);
     sidebar->addWidget(label(QStringLiteral("РАБОЧЕЕ МЕСТО"), "section"));
