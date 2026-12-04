@@ -113,12 +113,26 @@ esp_err_t GalvoSystem::set_position(Position pos) {
 }
 
 esp_err_t GalvoSystem::nudge(float dx, float dy) {
+    ESP_RETURN_ON_FALSE(is_ready(), ESP_ERR_INVALID_STATE, TAG, "GalvoSystem not initialized");
     ESP_RETURN_ON_FALSE(std::isfinite(dx) && std::isfinite(dy), ESP_ERR_INVALID_ARG, TAG, "Non-finite delta");
+
+    ESP_RETURN_ON_FALSE(xSemaphoreTake(mutex_, pdMS_TO_TICKS(100)) == pdTRUE,
+                        ESP_ERR_TIMEOUT, TAG, "Mutex timeout");
+
     const Position target{
         std::clamp(pos_.x + dx, 0.0f, 1.0f),
         std::clamp(pos_.y + dy, 0.0f, 1.0f),
     };
-    return set_position(target);
+    esp_err_t err = x_dac_.set_fraction(target.x);
+    if (err == ESP_OK) {
+        err = y_dac_.set_fraction(target.y);
+    }
+    if (err == ESP_OK) {
+        pos_ = target;
+    }
+
+    xSemaphoreGive(mutex_);
+    return err;
 }
 
 }  // namespace galvo

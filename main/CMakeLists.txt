@@ -1,9 +1,10 @@
 idf_component_register(
     SRCS "main.cpp" 
-         "rmt_loopback.cpp"
+         "host_link.cpp"
+	 "tracking.cpp"
   INCLUDE_DIRS "."
-  PRIV_REQUIRES spi_flash
-                mcp4725
+  PRIV_REQUIRES driver
+		esp_timer
                 galvo_system
                 optical_link
                 i2c_bus
