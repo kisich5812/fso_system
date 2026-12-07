@@ -806,6 +806,9 @@ void TrackerFsm::stop()
         vTaskDelete(task_);
         task_ = nullptr;
     }
+    if (cfg_.optical != nullptr) {
+        cfg_.optical->set_idle_carrier(false);
+    }
     state_.store(TrackState::Idle, std::memory_order_relaxed);
 }
 
@@ -882,6 +885,7 @@ void TrackerFsm::task_loop()
 
 void TrackerFsm::run_listen_ether()
 {
+    cfg_.optical->set_idle_carrier(false);
     // Разброс окна прослушивания по node_id, чтобы две платы не стартовали синхронно
     const uint32_t jitter_ms = (node_id_ & 0x1FFU);
     const uint32_t listen_ms = cfg_.lora_listen_ms + jitter_ms;
@@ -917,6 +921,7 @@ void TrackerFsm::run_listen_ether()
 
 void TrackerFsm::run_wait_to_be_found()
 {
+    cfg_.optical->set_idle_carrier(false);
     // flags bit 0 = наш луч уже наведён на соседа (self_locked_)
     const uint8_t find_flags = self_locked_ ? 1U : 0U;
     send_lora_msg(LoraMsgType::FindMe, 0, 0, find_flags);
@@ -983,6 +988,7 @@ void TrackerFsm::run_wait_to_be_found()
 
 void TrackerFsm::run_scan_peer()
 {
+    cfg_.optical->set_idle_carrier(false);
     const uint16_t steps = std::max<uint16_t>(cfg_.grid_steps, 2);
     const float dx = (cfg_.scan_max_x - cfg_.scan_min_x) / static_cast<float>(steps - 1);
     const float dy = (cfg_.scan_max_y - cfg_.scan_min_y) / static_cast<float>(steps - 1);
@@ -1088,6 +1094,7 @@ void TrackerFsm::enter_locked()
     optical_rx_deadline_ = 0;
     host_tx_seen_.store(false, std::memory_order_relaxed);
     state_.store(TrackState::Locked, std::memory_order_relaxed);
+    cfg_.optical->set_idle_carrier(true);
 }
 
 void TrackerFsm::run_locked()

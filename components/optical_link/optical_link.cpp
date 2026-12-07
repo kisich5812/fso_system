@@ -446,6 +446,13 @@ esp_err_t Link::begin(const Config &cfg)
 
     tx_bits_.reserve(PREAMBLE_BITS + SYNC_BITS + WIRE_DATA_BITS + 1 + INTER_FRAME_GAP_BITS);
     tx_symbols_.reserve(tx_bits_.capacity() / 2 + 1);
+    idle_symbols_.assign(128, rmt_symbol_word_t{});
+    for (auto &s : idle_symbols_) {
+        s.level0 = 1;
+        s.duration0 = tx_bit_ticks_;
+        s.level1 = 0;
+        s.duration1 = tx_bit_ticks_;
+    }
 
     // Задачи создаём ДО регистрации ISR, чтобы rx_task_handle_ уже был валиден
     if (xTaskCreate(rx_task_entry, "optical_rx", 6144, this, 10, &rx_task_handle_) != pdPASS ||
@@ -522,6 +529,7 @@ void Link::deinit()
     frames_ok_.store(0, std::memory_order_relaxed);
     rx_overflows_.store(0, std::memory_order_relaxed);
     rx_queue_drops_.store(0, std::memory_order_relaxed);
+    idle_carrier_.store(false, std::memory_order_relaxed);
 }
 
 esp_err_t Link::arm_receiver()
@@ -548,6 +556,11 @@ uint8_t Link::free_tx_slots() const
     return tx_credits_ == nullptr ? 0 : static_cast<uint8_t>(uxSemaphoreGetCount(tx_credits_));
 }
 
+void Link::set_idle_carrier(bool enable)
+{
+    idle_carrier_.store(enable, std::memory_order_release);
+}
+
 bool Link::receive(Frame &out, TickType_t timeout)
 {
     if (rx_frame_q_ == nullptr) {
@@ -564,32 +577,52 @@ void Link::tx_task_entry(void *arg)
 void Link::tx_task()
 {
     TxSlot slot;
-    rmt_transmit_config_t tc = {};  // loop_count = 0, после кадра лазер гасится (LOW)
+    rmt_transmit_config_t tc = {};  // loop_count = 0
 
     for (;;) {
-        if (xQueueReceive(tx_slot_q_, &slot, portMAX_DELAY) != pdTRUE) {
+        const bool idle_on = idle_carrier_.load(std::memory_order_acquire) && !idle_symbols_.empty();
+        const TickType_t wait_ticks = idle_on ? 0 : pdMS_TO_TICKS(10);
+
+        if (xQueueReceive(tx_slot_q_, &slot, wait_ticks) == pdTRUE) {
+            if (xSemaphoreTake(tx_mutex_, portMAX_DELAY) == pdTRUE) {
+                build_tx_symbols(slot.data, tx_bit_ticks_, tx_bits_, tx_symbols_);
+                esp_err_t err = rmt_transmit(tx_chan_, encoder_, tx_symbols_.data(),
+                                             tx_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
+                if (err == ESP_OK) {
+                    err = rmt_tx_wait_all_done(tx_chan_, -1);
+                }
+                xSemaphoreGive(tx_mutex_);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "rmt_transmit failed: %s", esp_err_to_name(err));
+                }
+            }
+
+            xSemaphoreGive(tx_credits_);
+
+            // Сообщаем ПК, когда освободилось 2 слота (пора доливать) или все 4 (канал полностью пуст)
+            const uint8_t free_now = free_tx_slots();
+            if ((free_now == 2 || free_now == TX_SLOTS) && cfg_.on_tx_space != nullptr) {
+                cfg_.on_tx_space(free_now, cfg_.on_tx_space_ctx);
+            }
             continue;
         }
 
-        if (xSemaphoreTake(tx_mutex_, portMAX_DELAY) == pdTRUE) {
-            build_tx_symbols(slot.data, tx_bit_ticks_, tx_bits_, tx_symbols_);
-            esp_err_t err = rmt_transmit(tx_chan_, encoder_, tx_symbols_.data(),
-                                         tx_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
-            if (err == ESP_OK) {
-                err = rmt_tx_wait_all_done(tx_chan_, -1);
+        // Пока очередь пакетов пуста и лучи сведены — светим 0xAA блоками (~2 мс на 125 кбит/с)
+        if (idle_on) {
+            if (xSemaphoreTake(tx_mutex_, 0) == pdTRUE) {
+                esp_err_t err = rmt_transmit(tx_chan_, encoder_, idle_symbols_.data(),
+                                             idle_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
+                if (err == ESP_OK) {
+                    err = rmt_tx_wait_all_done(tx_chan_, -1);
+                }
+                xSemaphoreGive(tx_mutex_);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "rmt idle carrier failed: %s", esp_err_to_name(err));
+                    vTaskDelay(pdMS_TO_TICKS(5));
+                }
+            } else {
+                vTaskDelay(1);
             }
-            xSemaphoreGive(tx_mutex_);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "rmt_transmit failed: %s", esp_err_to_name(err));
-            }
-        }
-
-        xSemaphoreGive(tx_credits_);
-
-        // Сообщаем ПК, когда освободилось 2 слота (пора доливать) или все 4 (канал полностью пуст)
-        const uint8_t free_now = free_tx_slots();
-        if ((free_now == 2 || free_now == TX_SLOTS) && cfg_.on_tx_space != nullptr) {
-            cfg_.on_tx_space(free_now, cfg_.on_tx_space_ctx);
         }
     }
 }

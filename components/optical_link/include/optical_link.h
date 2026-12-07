@@ -94,6 +94,9 @@ public:
     uint32_t rx_overflows() const { return rx_overflows_.load(std::memory_order_relaxed); }
     uint32_t rx_queue_drops() const { return rx_queue_drops_.load(std::memory_order_relaxed); }
 
+    void set_idle_carrier(bool enable);
+    bool idle_carrier() const { return idle_carrier_.load(std::memory_order_relaxed); }
+
 private:
     static constexpr size_t kRxDmaSymbols = 256;
     static constexpr size_t kRxRingSymbols = 4096;
@@ -139,6 +142,8 @@ private:
     std::atomic<uint32_t> frames_ok_{0};
     std::atomic<uint32_t> rx_overflows_{0};
     std::atomic<uint32_t> rx_queue_drops_{0};
+    std::vector<rmt_symbol_word_t> idle_symbols_;
+    std::atomic<bool> idle_carrier_{false};
 };
 
 }  // namespace optical
