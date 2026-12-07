@@ -186,6 +186,7 @@ public:
 
     // Можно дёрнуть с верхнего уровня при длительной потере пакетов
     void request_realign();
+    void note_host_tx() { host_tx_seen_.store(true, std::memory_order_relaxed); }
 
 private:
     enum class LoraMsgType : uint8_t {
@@ -203,6 +204,7 @@ private:
     void run_wait_to_be_found();
     void run_scan_peer();
     void run_locked();
+    void enter_locked();
 
     void handle_imu_shift();
     void send_lora_msg(LoraMsgType type, uint16_t arg1 = 0, uint16_t arg2 = 0, uint8_t flags = 0);
@@ -218,6 +220,9 @@ private:
 
     std::atomic<TrackState> state_{TrackState::Idle};
     std::atomic<bool> realign_req_{false};
+    std::atomic<bool> host_tx_seen_{false};
+    uint32_t observed_rx_frames_ = 0;
+    int64_t optical_rx_deadline_ = 0;
 
     bool self_locked_ = false;  // Наш луч наведён на фотодиод соседа
     bool peer_locked_ = false;  // Луч соседа наведён на наш фотодиод

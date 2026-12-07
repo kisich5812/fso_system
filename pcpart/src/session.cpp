@@ -151,6 +151,8 @@ struct ReliableSession::Impl {
     bool alive = false;
     TransportTime last_activity{};
     TransportTime last_received{};
+    TransportTime last_poll{};
+    TransportClock::duration paused_time{};
     std::optional<std::uint64_t> ping_nonce;
 
     Impl(ITransport& transport, SessionConfig value)
@@ -555,9 +557,15 @@ struct ReliableSession::Impl {
             }
         }
     }
-    std::vector<SessionEvent> poll(TransportTime now) {
+    std::vector<SessionEvent> poll(TransportTime wall_now) {
+        const auto previous_state = queue.optical_state(wall_now);
+        auto transport_events = queue.poll(wall_now);
+        const auto state = queue.optical_state(wall_now);
+        if (initialized && previous_state == OpticalState::searching) paused_time += wall_now - last_poll;
+        last_poll = wall_now;
+        const auto now = wall_now - paused_time;
         if (!initialized) { last_activity = last_received = now; initialized = true; }
-        for (const auto& transport_event : queue.poll(now)) {
+        for (const auto& transport_event : transport_events) {
             if (transport_event.type == TransportEventType::tx_submitted) {
                 submitted(transport_event.tx_tag, now);
             } else if (transport_event.type == TransportEventType::rx_packet) {
@@ -566,11 +574,14 @@ struct ReliableSession::Impl {
                 if (!decoded) { ++counters.decode_failures; continue; }
                 counters.corrected_symbols += decoded.corrected_symbols;
                 last_activity = last_received = now;
-                if (!alive) { alive = true; event(SessionEventType::peer_up); }
+                if (!alive && state != OpticalState::searching) { alive = true; event(SessionEventType::peer_up); }
                 received_packet(*decoded.packet, now);
             }
         }
-        if (alive && now - last_received >= config.peer_timeout) { alive = false; event(SessionEventType::peer_down); }
+        if (alive && (state == OpticalState::searching || now - last_received >= config.peer_timeout)) {
+            alive = false;
+            event(SessionEventType::peer_down);
+        }
         if (incoming && now - incoming->progress_at >= config.progress_timeout) {
             fail_receive("Receive progress timeout", AbortReason::timeout);
         }
@@ -579,7 +590,7 @@ struct ReliableSession::Impl {
             incoming->ack_at.reset();
             incoming->packets_since_ack = 0;
         }
-        if (now - last_activity >= config.idle_ping) {
+        if (state != OpticalState::searching && now - last_activity >= config.idle_ping) {
             const auto nonce = next_token++;
             std::vector<Byte> payload{version, static_cast<Byte>(Kind::ping)};
             put(payload, nonce, 8);

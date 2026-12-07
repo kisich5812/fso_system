@@ -22,7 +22,10 @@ enum class Command : uint8_t {
     BufferStatus = 0x03,
     Ping = 0x04,
     Log = 0x05,
+    LinkState = 0x06,
 };
+
+enum class LinkState : uint8_t { TrackingDisabled = 0, Searching = 1, Locked = 2 };
 
 enum class ActivePort : uint8_t {
     None = 0,
@@ -35,12 +38,15 @@ using TxPacketCallback = uint8_t (*)(const uint8_t *data, size_t len, uint32_t r
 
 // Вызывается при запросе BUFFER_STATUS. Должен вернуть число свободных слотов (0..4).
 using FreeSlotsCallback = uint8_t (*)(void *ctx);
+using LinkStateCallback = LinkState (*)(void *ctx);
 
 struct Config {
     uint32_t uart_baud_rate = kDefaultUartBaud;
     bool redirect_esp_log = true;
+    ActivePort port = ActivePort::Uart0;
     TxPacketCallback on_tx_packet = nullptr;
     FreeSlotsCallback on_free_slots = nullptr;
+    LinkStateCallback on_link_state = nullptr;
     void *cb_ctx = nullptr;
 };
 
@@ -82,6 +88,7 @@ private:
     esp_err_t send_frame(Command cmd, uint32_t req_id, const uint8_t *payload, size_t payload_len,
                          TickType_t timeout = pdMS_TO_TICKS(50));
     esp_err_t write_port_bytes(ActivePort port, const uint8_t *data, size_t len, TickType_t timeout);
+    void send_link_state(uint32_t req_id);
 
     static int log_vprintf_hook(const char *fmt, va_list args);
 
@@ -90,10 +97,9 @@ private:
     SemaphoreHandle_t tx_mutex_ = nullptr;
     std::atomic<ActivePort> active_port_{ActivePort::None};
 
-    PortParser uart_parser_{};
-    PortParser usb_parser_{};
+    PortParser parser_{};
     uint8_t tx_raw_[kMaxRawFrame] = {};
-    uint8_t tx_cobs_[kMaxCobsFrame + 1] = {};  // +1 под разделитель 0x00
+    uint8_t tx_cobs_[kMaxCobsFrame + 2] = {}; // Delimiter before and after each frame.
 
     vprintf_like_t prev_vprintf_ = nullptr;
     static HostLink *s_log_instance_;

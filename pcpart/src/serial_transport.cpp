@@ -71,6 +71,14 @@ std::vector<TransportEvent> SerialTransport::poll(TransportTime /*now*/) {
                 if (!frame.payload.empty() || frame.request_id == 0) { ++stats_.malformed_messages; continue; }
                 event.type = TransportEventType::pong;
                 break;
+            case Command::link_state:
+                if (frame.payload.size() != 1 || frame.payload[0] > static_cast<Byte>(OpticalState::locked)) {
+                    ++stats_.malformed_messages;
+                    continue;
+                }
+                event.type = TransportEventType::link_state;
+                event.optical_state = static_cast<OpticalState>(frame.payload[0]);
+                break;
             case Command::log:
                 event.type = TransportEventType::log;
                 event.message.assign(frame.payload.begin(), frame.payload.end());

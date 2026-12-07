@@ -652,10 +652,13 @@ void MainWindow::onStatistics(const GuiStatistics& stats) {
     stats_errors_->setToolTip(QStringLiteral("Ошибки протокола: %1\nUART CRC: %2\nUART COBS: %3\nДубликаты: %4\nПотери эмулятора: %5\nПорча эмулятора: %6")
         .arg(stats.session.protocol_errors).arg(stats.parser.invalid_crc).arg(stats.parser.invalid_cobs).arg(stats.session.duplicate_fragments)
         .arg(stats.transport.simulated_drops).arg(stats.transport.simulated_corruptions));
-    peer_status_->setText(stats.peer_alive ? QStringLiteral("●  Собеседник на связи") : QStringLiteral("Ожидаем собеседника"));
+    const bool aligning = stats.optical_state == OpticalState::searching;
+    peer_status_->setText(aligning ? QStringLiteral("Наведение луча")
+        : stats.peer_alive ? QStringLiteral("●  Собеседник на связи") : QStringLiteral("Ожидаем собеседника"));
     peer_status_->setProperty("alive", stats.peer_alive); repolish(peer_status_);
     controller_status_->setText(stats.controller_responding ? (mode_->currentIndex() == 0 ? QStringLiteral("Эмулятор отвечает") : QStringLiteral("ESP отвечает по UART")) : QStringLiteral("Нет ответа на локальный PING"));
-    if (stats.free_slots >= 0) { slots_->setValue(4 - stats.free_slots); slots_->setFormat(QStringLiteral("Буфер: %v / 4")); }
+    if (aligning) { slots_->setValue(0); slots_->setFormat(QStringLiteral("Передача приостановлена")); }
+    else if (stats.free_slots >= 0) { slots_->setValue(4 - stats.free_slots); slots_->setFormat(QStringLiteral("Буфер: %v / 4")); }
     rates_->setText(QStringLiteral("TX %1/с    ·    RX %2/с").arg(size_text(static_cast<quint64>(stats.tx_bytes_per_second))).arg(size_text(static_cast<quint64>(stats.rx_bytes_per_second))));
 }
 void MainWindow::addLog(const QString& level, const QString& message) {

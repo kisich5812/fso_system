@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include "config.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "host_link.hpp"
@@ -23,6 +25,11 @@ constexpr bool kRxInvert = false;       // true, если приёмник вы�
 
 // Настройки блока наведения L1
 constexpr bool kEnableTracking = true;  // false — пропустить L1 и сразу гонять пакеты на столе
+#ifdef FSO_HOST_USB_JTAG
+constexpr host::ActivePort kHostPort = host::ActivePort::UsbJtag;
+#else
+constexpr host::ActivePort kHostPort = host::ActivePort::Uart0;  // CH343
+#endif
 constexpr uint32_t kLoraFreqHz = 868'000'000;
 constexpr gpio_num_t kImuInt1Gpio = GPIO_NUM_NC;  // Укажи пин, если INT1 LSM6DS3 разведён
 
@@ -34,6 +41,17 @@ tracking::LoraRadio s_lora;
 tracking::TrackerFsm s_tracker;
 optical::Link s_optical;
 host::HostLink s_host;
+std::atomic<bool> s_tracking_initializing{kEnableTracking};
+
+host::LinkState on_host_link_state(void *)
+{
+    if (s_tracking_initializing.load(std::memory_order_acquire)) return host::LinkState::Searching;
+    switch (s_tracker.state()) {
+        case tracking::TrackState::Idle: return host::LinkState::TrackingDisabled;
+        case tracking::TrackState::Locked: return host::LinkState::Locked;
+        default: return host::LinkState::Searching;
+    }
+}
 
 uint8_t on_host_tx_packet(const uint8_t *data, size_t len, uint32_t req_id, void *)
 {
@@ -43,7 +61,7 @@ uint8_t on_host_tx_packet(const uint8_t *data, size_t len, uint32_t req_id, void
     }
 
     // Если наведение активно, но лучи ещё не сведены — не мешаем зондам наведения
-    if (s_tracker.is_running() && !s_tracker.is_locked()) {
+    if (on_host_link_state(nullptr) == host::LinkState::Searching) {
         ESP_LOGW(TAG, "TX_PACKET dropped: L1 not locked yet");
         return s_optical.free_tx_slots();
     }
@@ -51,13 +69,15 @@ uint8_t on_host_tx_packet(const uint8_t *data, size_t len, uint32_t req_id, void
     const esp_err_t err = s_optical.enqueue_tx(data, 0);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "TX buffer full (req=%" PRIu32 ")", req_id);
+    } else {
+        s_tracker.note_host_tx();
     }
     return s_optical.free_tx_slots();
 }
 
 uint8_t on_host_free_slots(void *)
 {
-    if (s_tracker.is_running() && !s_tracker.is_locked()) {
+    if (on_host_link_state(nullptr) == host::LinkState::Searching) {
         return 0;  // Пока наведение не завершено, держим ПК на паузе
     }
     return s_optical.free_tx_slots();
@@ -66,29 +86,40 @@ uint8_t on_host_free_slots(void *)
 void on_optical_tx_space(uint8_t free_slots, void *)
 {
     if (s_host.active_port() != host::ActivePort::None) {
-        s_host.send_buffer_status(free_slots, 0);
+        s_host.send_buffer_status(on_host_link_state(nullptr) == host::LinkState::Searching ? 0 : free_slots, 0);
     }
 }
 
 void optical_rx_bridge_task(void *)
 {
     optical::Frame frame;
+    uint32_t uart_drops = 0;
+    uint32_t reported_queue_drops = 0;
+    uint32_t reported_ring_overflows = 0;
+    uint32_t reported_uart_drops = 0;
+    int64_t next_report_at = 0;
 
     for (;;) {
-        if (!s_optical.receive(frame, portMAX_DELAY)) {
-            continue;
-        }
-
-        if (s_host.active_port() != host::ActivePort::None) {
-            const esp_err_t err = s_host.send_rx_packet(frame.data, optical::PACKET_SIZE, 0);
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "send_rx_packet failed: %s", esp_err_to_name(err));
+        if (s_optical.receive(frame, pdMS_TO_TICKS(250))) {
+            auto err = s_host.send_rx_packet(frame.data, optical::PACKET_SIZE);
+            // Leave persistent loss to the end-to-end protocol instead of blocking RX indefinitely.
+            if (err == ESP_ERR_TIMEOUT || err == ESP_FAIL) {
+                err = s_host.send_rx_packet(frame.data, optical::PACKET_SIZE);
             }
-        } else {
-            ESP_LOGI(TAG, "RX packet #%lu (%u bps) | head: %02X %02X %02X %02X",
-                     static_cast<unsigned long>(s_optical.frames_ok()),
-                     static_cast<unsigned>(frame.rate),
-                     frame.data[0], frame.data[1], frame.data[2], frame.data[3]);
+            if (err != ESP_OK) ++uart_drops;
+        }
+        const auto queue_drops = s_optical.rx_queue_drops();
+        const auto ring_overflows = s_optical.rx_overflows();
+        if (s_host.active_port() != host::ActivePort::None &&
+            (queue_drops != reported_queue_drops || ring_overflows != reported_ring_overflows ||
+             uart_drops != reported_uart_drops) &&
+            esp_timer_get_time() >= next_report_at) {
+            ESP_LOGW(TAG, "RX losses (cumulative): queue=%" PRIu32 ", RMT ring=%" PRIu32 ", host=%" PRIu32,
+                     queue_drops, ring_overflows, uart_drops);
+            reported_queue_drops = queue_drops;
+            reported_ring_overflows = ring_overflows;
+            reported_uart_drops = uart_drops;
+            next_report_at = esp_timer_get_time() + 1'000'000;
         }
     }
 }
@@ -161,12 +192,14 @@ extern "C" void app_main(void)
     BaseType_t ok = xTaskCreate(optical_rx_bridge_task, "opt_rx_bridge", 4096, nullptr, 7, nullptr);
     ESP_ERROR_CHECK(ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 
-    // 3. Связь с ПК (автовыбор UART0 921600 / USB Serial JTAG + перехват ESP_LOG)
+    // 3. Связь с ПК через выбранный порт.
     host::Config host_cfg;
     host_cfg.uart_baud_rate = host::kDefaultUartBaud;
     host_cfg.redirect_esp_log = true;
+    host_cfg.port = kHostPort;
     host_cfg.on_tx_packet = &on_host_tx_packet;
     host_cfg.on_free_slots = &on_host_free_slots;
+    host_cfg.on_link_state = &on_host_link_state;
     host_cfg.cb_ctx = nullptr;
     ESP_ERROR_CHECK(s_host.begin(host_cfg));
 
@@ -174,6 +207,7 @@ extern "C" void app_main(void)
     if (kEnableTracking) {
         init_tracking_subsystem();
     }
+    s_tracking_initializing.store(false, std::memory_order_release);
 
     ESP_LOGI(TAG, "FSO station ready (TX=%d, RX=%d, rate=%u bps, tracking=%d)",
              static_cast<int>(board::kTxGpio),

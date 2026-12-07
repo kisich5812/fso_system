@@ -13,7 +13,7 @@ struct UdpConfig {
     double corruption_probability = 0.0; // Per optical packet, after RS encoding.
     std::size_t corrupted_bytes = 10;     // Distinct positions, nonzero XOR masks.
     std::uint32_t random_seed = 1;
-    std::chrono::microseconds packet_interval{16576}; // (255 + 4 PHY bytes) * 8 / 125 kbit/s.
+    std::chrono::microseconds packet_interval{18672}; // (32 + 255*9 + 1 + 6) bits at 125 kbit/s.
 };
 
 // Local emulated ESP has four TX slots. Optical datagrams contain exactly 255

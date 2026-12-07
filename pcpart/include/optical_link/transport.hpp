@@ -12,7 +12,8 @@ using TransportTime = TransportClock::time_point;
 inline constexpr std::size_t kDeviceSlots = 4;
 inline constexpr std::size_t kRefillBatchSize = 2;
 
-enum class TransportEventType { rx_packet, buffer_status, pong, log, tx_submitted };
+enum class OpticalState : Byte { tracking_disabled = 0, searching = 1, locked = 2, unknown = 255 };
+enum class TransportEventType { rx_packet, buffer_status, pong, log, tx_submitted, link_state };
 struct TransportEvent {
     TransportEventType type{};
     Codeword packet{};
@@ -20,6 +21,7 @@ struct TransportEvent {
     std::uint32_t request_id = 0;
     std::uint64_t tx_tag = 0; // TxQueue notification, not an optical delivery ACK.
     std::string message;
+    OpticalState optical_state = OpticalState::unknown;
 };
 
 struct TransportStats {

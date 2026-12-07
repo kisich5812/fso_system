@@ -8,7 +8,7 @@
 namespace optical_link {
 
 enum class Command : Byte {
-    tx_packet = 0x01, rx_packet = 0x02, buffer_status = 0x03, ping = 0x04, log = 0x05
+    tx_packet = 0x01, rx_packet = 0x02, buffer_status = 0x03, ping = 0x04, log = 0x05, link_state = 0x06
 };
 
 struct Frame {

@@ -129,27 +129,27 @@ esp_err_t HostLink::begin(const Config &cfg)
     tx_mutex_ = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(tx_mutex_ != nullptr, ESP_ERR_NO_MEM, TAG, "tx_mutex alloc failed");
 
-    // 1) UART0 (CH343)
-    if (!uart_is_driver_installed(UART_NUM_0)) {
-        ESP_RETURN_ON_ERROR(uart_driver_install(UART_NUM_0, kDriverBufSize, kDriverBufSize, 0, nullptr, 0),
-                            TAG, "uart_driver_install failed");
-    }
-    uart_config_t uart_cfg = {};
-    uart_cfg.baud_rate = static_cast<int>(cfg_.uart_baud_rate);
-    uart_cfg.data_bits = UART_DATA_8_BITS;
-    uart_cfg.parity = UART_PARITY_DISABLE;
-    uart_cfg.stop_bits = UART_STOP_BITS_1;
-    uart_cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
-    uart_cfg.source_clk = UART_SCLK_DEFAULT;
-    ESP_RETURN_ON_ERROR(uart_param_config(UART_NUM_0, &uart_cfg), TAG, "uart_param_config failed");
-
-    // 2) Встроенный USB Serial/JTAG (нативный USB ESP32-S3)
-    usb_serial_jtag_driver_config_t usb_cfg = {};
-    usb_cfg.rx_buffer_size = kDriverBufSize;
-    usb_cfg.tx_buffer_size = kDriverBufSize;
-    esp_err_t usb_err = usb_serial_jtag_driver_install(&usb_cfg);
-    if (usb_err != ESP_OK && usb_err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "usb_serial_jtag init failed: %s (UART0 remains active)", esp_err_to_name(usb_err));
+    if (cfg_.port == ActivePort::Uart0) {
+        if (!uart_is_driver_installed(UART_NUM_0)) {
+            ESP_RETURN_ON_ERROR(uart_driver_install(UART_NUM_0, kDriverBufSize, kDriverBufSize, 0, nullptr, 0),
+                                TAG, "uart_driver_install failed");
+        }
+        uart_config_t uart_cfg = {};
+        uart_cfg.baud_rate = static_cast<int>(cfg_.uart_baud_rate);
+        uart_cfg.data_bits = UART_DATA_8_BITS;
+        uart_cfg.parity = UART_PARITY_DISABLE;
+        uart_cfg.stop_bits = UART_STOP_BITS_1;
+        uart_cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+        uart_cfg.source_clk = UART_SCLK_DEFAULT;
+        ESP_RETURN_ON_ERROR(uart_param_config(UART_NUM_0, &uart_cfg), TAG, "uart_param_config failed");
+    } else if (cfg_.port == ActivePort::UsbJtag) {
+        usb_serial_jtag_driver_config_t usb_cfg = {};
+        usb_cfg.rx_buffer_size = kDriverBufSize;
+        usb_cfg.tx_buffer_size = kDriverBufSize;
+        const auto err = usb_serial_jtag_driver_install(&usb_cfg);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
+    } else {
+        return ESP_ERR_INVALID_ARG;
     }
 
     if (cfg_.redirect_esp_log) {
@@ -181,13 +181,12 @@ void HostLink::deinit()
         tx_mutex_ = nullptr;
     }
     active_port_.store(ActivePort::None, std::memory_order_relaxed);
-    uart_parser_ = {};
-    usb_parser_ = {};
+    parser_ = {};
 }
 
 esp_err_t HostLink::send_rx_packet(const uint8_t *data, size_t len, uint32_t req_id)
 {
-    if (!data || len == 0 || len > kMaxPayloadSize) {
+    if (!data || len != kMaxPayloadSize) {
         return ESP_ERR_INVALID_ARG;
     }
     return send_frame(Command::RxPacket, req_id, data, len);
@@ -236,10 +235,11 @@ esp_err_t HostLink::send_frame(Command cmd, uint32_t req_id, const uint8_t *payl
     const uint16_t crc = crc16_ccitt_false(tx_raw_, body_len);
     write_be16(&tx_raw_[body_len], crc);
 
-    const size_t enc_len = cobs_encode(tx_raw_, body_len + kCrcSize, tx_cobs_);
-    tx_cobs_[enc_len] = 0x00;  // Разделитель кадра
+    tx_cobs_[0] = 0;
+    const size_t enc_len = cobs_encode(tx_raw_, body_len + kCrcSize, tx_cobs_ + 1);
+    tx_cobs_[enc_len + 1] = 0;
 
-    const esp_err_t err = write_port_bytes(port, tx_cobs_, enc_len + 1, timeout);
+    const esp_err_t err = write_port_bytes(port, tx_cobs_, enc_len + 2, timeout);
     xSemaphoreGive(tx_mutex_);
     return err;
 }
@@ -267,22 +267,13 @@ void HostLink::rx_task()
     uint8_t chunk[256];
 
     for (;;) {
-        bool any_data = false;
-
-        const int u_len = uart_read_bytes(UART_NUM_0, chunk, sizeof(chunk), 0);
-        if (u_len > 0) {
-            any_data = true;
-            feed_bytes(ActivePort::Uart0, uart_parser_, chunk, static_cast<size_t>(u_len));
-        }
-
-        const int j_len = usb_serial_jtag_read_bytes(chunk, sizeof(chunk), 0);
-        if (j_len > 0) {
-            any_data = true;
-            feed_bytes(ActivePort::UsbJtag, usb_parser_, chunk, static_cast<size_t>(j_len));
-        }
-
-        if (!any_data) {
-            vTaskDelay(pdMS_TO_TICKS(1));
+        const int count = cfg_.port == ActivePort::Uart0
+            ? uart_read_bytes(UART_NUM_0, chunk, sizeof(chunk), 1)
+            : usb_serial_jtag_read_bytes(chunk, sizeof(chunk), 1);
+        if (count > 0) {
+            feed_bytes(cfg_.port, parser_, chunk, static_cast<size_t>(count));
+        } else if (count < 0) {
+            vTaskDelay(1);
         }
     }
 }
@@ -321,20 +312,25 @@ void HostLink::handle_cobs_frame(ActivePort port, const uint8_t *encoded, size_t
         return;
     }
 
-    // Валидный кадр принят — привязываем активный порт к этому разъёму
-    active_port_.store(port, std::memory_order_relaxed);
-
     const auto cmd = static_cast<Command>(raw[0]);
     const uint32_t req_id = read_be32(&raw[1]);
     const uint8_t *payload = &raw[kHeaderSize];
     const size_t payload_len = body_len - kHeaderSize;
 
+    const bool query = (cmd == Command::Ping || cmd == Command::BufferStatus) &&
+                       req_id != 0 && payload_len == 0;
+    const bool packet = cmd == Command::TxPacket && payload_len == kMaxPayloadSize;
+    if (!query && !packet) return;
+    active_port_.store(port, std::memory_order_release);
+
     switch (cmd) {
         case Command::Ping:
-            send_frame(Command::Ping, req_id, payload, payload_len);
+            send_link_state(req_id);
+            send_frame(Command::Ping, req_id, nullptr, 0);
             break;
 
         case Command::BufferStatus: {
+            send_link_state(req_id);
             const uint8_t free_slots = cfg_.on_free_slots ? cfg_.on_free_slots(cfg_.cb_ctx) : 0;
             send_buffer_status(free_slots, req_id);
             break;
@@ -352,9 +348,17 @@ void HostLink::handle_cobs_frame(ActivePort port, const uint8_t *encoded, size_t
 
         case Command::RxPacket:
         case Command::Log:
+        case Command::LinkState:
         default:
             break;
     }
+}
+
+void HostLink::send_link_state(uint32_t req_id)
+{
+    if (cfg_.on_link_state == nullptr) return;
+    const auto state = static_cast<uint8_t>(cfg_.on_link_state(cfg_.cb_ctx));
+    send_frame(Command::LinkState, req_id, &state, 1);
 }
 
 int HostLink::log_vprintf_hook(const char *fmt, va_list args)

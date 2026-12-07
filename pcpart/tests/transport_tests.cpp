@@ -139,22 +139,26 @@ void test_serial_adapter() {
     stream->inject({0});
     stream->inject(encode_frame({Command::log, 0, {'h', 'e', 'l', 'l', 'o'}}));
     stream->inject(encode_frame({Command::rx_packet, 0, {packet.begin(), packet.end()}}));
+    stream->inject(encode_frame({Command::link_state, 0x123400FF, {1}}));
     stream->inject(encode_frame({Command::buffer_status, 0x123400FF, {4}}));
     stream->inject(encode_frame({Command::ping, 123, {}}));
     stream->inject(encode_frame({Command::rx_packet, 0, {1}}));
     stream->inject(encode_frame({Command::buffer_status, 1, {5}}));
     stream->inject(encode_frame({Command::ping, 1, {1}}));
+    stream->inject(encode_frame({Command::link_state, 1, {3}}));
     stream->inject(encode_frame({static_cast<Command>(0xFF), 0, {}}));
     std::vector<TransportEvent> events;
     for (unsigned i = 0; i < 200; ++i) {
         auto next = transport.poll();
         events.insert(events.end(), next.begin(), next.end());
     }
-    require(events.size() == 4 && events[0].type == TransportEventType::log && events[0].message == "hello" &&
-            events[1].packet == packet && events[2].free_slots == 4 && events[2].request_id == 0x123400FF &&
-            events[3].type == TransportEventType::pong && events[3].request_id == 123, "Serial event decoding");
+    require(events.size() == 5 && events[0].type == TransportEventType::log && events[0].message == "hello" &&
+            events[1].packet == packet && events[2].type == TransportEventType::link_state &&
+            events[2].optical_state == OpticalState::searching && events[2].request_id == 0x123400FF &&
+            events[3].free_slots == 4 && events[3].request_id == 0x123400FF &&
+            events[4].type == TransportEventType::pong && events[4].request_id == 123, "Serial event decoding");
     require(log.str() == "[ESP] hello\n", "LOG must be printed");
-    require(transport.stats().malformed_messages == 4, "Serial malformed commands");
+    require(transport.stats().malformed_messages == 5, "Serial malformed commands");
     require(transport.tx_idle(), "Partial writes finish");
     FrameParser parser;
     const auto sent = parser.feed(stream->output);

@@ -42,7 +42,7 @@ void usage() {
         "  transport_demo serial --port /dev/ttyUSB0 [options]\n"
         "Common: --send-count N --text TEXT --duration SECONDS --expect N\n"
         "UDP: --loss 0..1 --corrupt 0..1 --error-bytes 1..255 --seed N\n"
-        "     --interval-us N (default 16576)\n"
+        "     --interval-us N (default 18672)\n"
         "Each message is a separate packet, up to 217 payload bytes.\n"
         "No fragmentation, optical ACKs or retransmissions at stage 2.\n";
 }

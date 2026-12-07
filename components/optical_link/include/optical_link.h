@@ -92,6 +92,7 @@ public:
 
     uint32_t frames_ok() const { return frames_ok_.load(std::memory_order_relaxed); }
     uint32_t rx_overflows() const { return rx_overflows_.load(std::memory_order_relaxed); }
+    uint32_t rx_queue_drops() const { return rx_queue_drops_.load(std::memory_order_relaxed); }
 
 private:
     static constexpr size_t kRxDmaSymbols = 256;
@@ -121,6 +122,7 @@ private:
     QueueHandle_t rx_frame_q_ = nullptr;
     QueueHandle_t rx_probe_q_ = nullptr;
     SemaphoreHandle_t tx_mutex_ = nullptr;
+    SemaphoreHandle_t tx_credits_ = nullptr;
 
     uint32_t tx_bit_ticks_ = 32;
     uint32_t idle_ticks_ = 4800;
@@ -134,9 +136,9 @@ private:
     std::vector<uint8_t> tx_bits_;
     std::vector<rmt_symbol_word_t> tx_symbols_;
 
-    std::atomic<bool> tx_busy_{false};
     std::atomic<uint32_t> frames_ok_{0};
     std::atomic<uint32_t> rx_overflows_{0};
+    std::atomic<uint32_t> rx_queue_drops_{0};
 };
 
 }  // namespace optical

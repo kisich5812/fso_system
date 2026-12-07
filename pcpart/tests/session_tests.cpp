@@ -69,6 +69,7 @@ struct Link {
 class VirtualTransport final : public ITransport {
 public:
     bool status_enabled = true;
+    OpticalState optical_state = OpticalState::unknown;
     VirtualTransport(Link& link, unsigned side) : link_(link), side_(side) {}
     void send_packet(const Codeword& packet) override {
         require(slots_.size() < 4, "Virtual ESP overflow");
@@ -104,8 +105,16 @@ public:
 private:
     void status(std::uint32_t id) {
         TransportEvent event;
+        if (id != 0 && optical_state != OpticalState::unknown) {
+            event.type = TransportEventType::link_state;
+            event.request_id = id;
+            event.optical_state = optical_state;
+            events_.push_back(event);
+        }
         event.type = TransportEventType::buffer_status;
         event.request_id = id;
+        // Real firmware reports zero credits while searching. Keep positive credits here
+        // to check that an explicit pause also overrides a stale buffer snapshot.
         event.free_slots = 4 - slots_.size();
         events_.push_back(event);
     }
@@ -367,6 +376,30 @@ void test_limits_and_malformed() {
     pair.step();
     require(pair.b.stats().protocol_errors == 99 && !pair.b.receiving(), "Malformed metadata rejected without allocation");
 }
+
+void test_alignment_pause() {
+    Pair pair;
+    pair.ta.optical_state = OpticalState::searching;
+    pair.tb.optical_state = OpticalState::searching;
+    const auto bytes = data(1024);
+    const auto id = pair.a.send(ContentType::file, bytes);
+    for (int i = 0; i < 5000; ++i) pair.step();
+    require(pair.ta.stats().submitted_packets == 0 && pair.a.sending() && pair.a.stats().failed_sends == 0,
+            "Fresh searching state pauses optical TX past ordinary progress timeout");
+    pair.ta.optical_state = OpticalState::locked;
+    pair.tb.optical_state = OpticalState::locked;
+    pair.run_until([&] { return !pair.a.sending(); });
+    require(received(pair.eb, id).data == bytes && pair.a.stats().completed_sends == 1,
+            "Queued transfer resumes after the beam is locked");
+
+    Pair unplugged;
+    unplugged.ta.optical_state = OpticalState::searching;
+    (void)unplugged.a.send(ContentType::file, bytes);
+    for (int i = 0; i < 300; ++i) unplugged.step();
+    unplugged.ta.status_enabled = false;
+    unplugged.run_until([&] { return unplugged.a.stats().failed_sends == 1; }, 7000);
+    require(!unplugged.a.sending(), "A stale searching status cannot disable timeouts indefinitely");
+}
 } // namespace
 
 int main() {
@@ -379,6 +412,7 @@ int main() {
         test_integrity_and_failures();
         test_keepalive();
         test_limits_and_malformed();
+        test_alignment_pause();
         std::cout << "All session, fragmentation, selective ACK, SHA256 and reliability tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

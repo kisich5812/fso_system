@@ -17,6 +17,7 @@ constexpr size_t RMT_MEM_SYMBOLS = 48;
 constexpr size_t PREAMBLE_BITS = 16;          // 0xAA 0xAA (10101010 10101010)
 constexpr size_t SYNC_BITS = 16;              // 0xD391
 constexpr size_t TOTAL_DATA_BITS = PACKET_SIZE * 8;
+constexpr size_t WIRE_DATA_BITS = PACKET_SIZE * 9; // 8 bits followed by the inverse of bit 0.
 constexpr size_t INTER_FRAME_GAP_BITS = 6;
 constexpr uint32_t IDLE_BITS = 24;
 constexpr uint32_t MAX_IDLE_TICKS = 32'000;   // 15-битный предел RMT
@@ -179,6 +180,7 @@ void build_tx_symbols(const uint8_t payload[PACKET_SIZE], uint32_t bit_ticks,
         for (int b = 7; b >= 0; --b) {
             bits.push_back(static_cast<uint8_t>((scrambled[i] >> b) & 1U));
         }
+        bits.push_back(static_cast<uint8_t>((scrambled[i] & 1U) ^ 1U));
     }
     // Стоп-бит '1' гарантирует фронт после последнего бита данных, затем межкадровая пауза '0'
     bits.push_back(1);
@@ -302,8 +304,8 @@ DecodeStatus try_decode_at(const std::vector<PulseRun> &runs, const std::vector<
         return DecodeStatus::NoMatch;
     }
 
-    const size_t last_data_bit = PREAMBLE_BITS + SYNC_BITS + TOTAL_DATA_BITS - 1;
-    const float frame_end_t = t0 + static_cast<float>(last_data_bit) * T + offset;
+    const size_t stop_bit = PREAMBLE_BITS + SYNC_BITS + WIRE_DATA_BITS;
+    const float frame_end_t = t0 + static_cast<float>(stop_bit) * T + offset;
     if (frame_end_t >= static_cast<float>(total_ticks)) {
         return DecodeStatus::NeedMoreData;
     }
@@ -311,10 +313,14 @@ DecodeStatus try_decode_at(const std::vector<PulseRun> &runs, const std::vector<
     std::memset(out_frame.data, 0, PACKET_SIZE);
     for (size_t bit_i = 0; bit_i < TOTAL_DATA_BITS; ++bit_i) {
         uint8_t bit = 0;
-        if (!sample(PREAMBLE_BITS + SYNC_BITS + bit_i, bit)) {
+        if (!sample(PREAMBLE_BITS + SYNC_BITS + bit_i + bit_i / 8, bit)) {
             return DecodeStatus::NeedMoreData;
         }
         out_frame.data[bit_i >> 3] |= static_cast<uint8_t>(bit << (7 - (bit_i & 7)));
+    }
+    uint8_t stop = 0;
+    if (!sample(stop_bit, stop) || stop != 1) {
+        return DecodeStatus::NoMatch;
     }
 
     lfsr_xor(out_frame.data, PACKET_SIZE);
@@ -355,6 +361,8 @@ bool IRAM_ATTR Link::on_rx_done(rmt_channel_handle_t, const rmt_rx_done_event_da
             eof_sym.val = 0;
             self->rx_ring_[head & kRxRingMask] = eof_sym;
             ++head;
+        } else {
+            self->rx_overflows_.fetch_add(1, std::memory_order_relaxed);
         }
         notify_bits |= NOTIFY_RX_REARM;
     }
@@ -395,11 +403,12 @@ esp_err_t Link::begin(const Config &cfg)
              cfg_.auto_rx_rate ? 1 : 0);
 
     tx_slot_q_ = xQueueCreate(TX_SLOTS, sizeof(TxSlot));
-    rx_frame_q_ = xQueueCreate(4, sizeof(Frame));
+    rx_frame_q_ = xQueueCreate(8, sizeof(Frame));
     rx_probe_q_ = xQueueCreate(4, sizeof(Probe));
     tx_mutex_ = xSemaphoreCreateMutex();
+    tx_credits_ = xSemaphoreCreateCounting(TX_SLOTS, TX_SLOTS);
 
-    if (!tx_slot_q_ || !rx_frame_q_ || !rx_probe_q_ || !tx_mutex_) {
+    if (!tx_slot_q_ || !rx_frame_q_ || !rx_probe_q_ || !tx_mutex_ || !tx_credits_) {
         deinit();
         return ESP_ERR_NO_MEM;
     }
@@ -435,8 +444,8 @@ esp_err_t Link::begin(const Config &cfg)
         return err;
     }
 
-    tx_bits_.reserve(PREAMBLE_BITS + SYNC_BITS + TOTAL_DATA_BITS + 1 + INTER_FRAME_GAP_BITS);
-    tx_symbols_.reserve(1100);
+    tx_bits_.reserve(PREAMBLE_BITS + SYNC_BITS + WIRE_DATA_BITS + 1 + INTER_FRAME_GAP_BITS);
+    tx_symbols_.reserve(tx_bits_.capacity() / 2 + 1);
 
     // Задачи создаём ДО регистрации ISR, чтобы rx_task_handle_ уже был валиден
     if (xTaskCreate(rx_task_entry, "optical_rx", 6144, this, 10, &rx_task_handle_) != pdPASS ||
@@ -506,9 +515,13 @@ void Link::deinit()
     }
     rx_ring_head_.store(0, std::memory_order_relaxed);
     rx_ring_tail_.store(0, std::memory_order_relaxed);
-    tx_busy_.store(false, std::memory_order_relaxed);
+    if (tx_credits_ != nullptr) {
+        vSemaphoreDelete(tx_credits_);
+        tx_credits_ = nullptr;
+    }
     frames_ok_.store(0, std::memory_order_relaxed);
     rx_overflows_.store(0, std::memory_order_relaxed);
+    rx_queue_drops_.store(0, std::memory_order_relaxed);
 }
 
 esp_err_t Link::arm_receiver()
@@ -521,20 +534,18 @@ esp_err_t Link::enqueue_tx(const uint8_t data[PACKET_SIZE], TickType_t timeout)
     if (!is_initialized() || !data) {
         return ESP_ERR_INVALID_ARG;
     }
+    // Reserve before publishing to the queue and retain the credit until RMT finishes.
+    if (xSemaphoreTake(tx_credits_, timeout) != pdTRUE) return ESP_ERR_NO_MEM;
     TxSlot slot;
     std::memcpy(slot.data, data, PACKET_SIZE);
-    return (xQueueSend(tx_slot_q_, &slot, timeout) == pdTRUE) ? ESP_OK : ESP_ERR_NO_MEM;
+    if (xQueueSend(tx_slot_q_, &slot, 0) == pdTRUE) return ESP_OK;
+    xSemaphoreGive(tx_credits_);
+    return ESP_ERR_NO_MEM;
 }
 
 uint8_t Link::free_tx_slots() const
 {
-    if (tx_slot_q_ == nullptr) {
-        return 0;
-    }
-    const uint32_t queued = static_cast<uint32_t>(uxQueueMessagesWaiting(tx_slot_q_));
-    const uint32_t in_flight = tx_busy_.load(std::memory_order_acquire) ? 1U : 0U;
-    const uint32_t used = queued + in_flight;
-    return (used >= TX_SLOTS) ? 0 : static_cast<uint8_t>(TX_SLOTS - used);
+    return tx_credits_ == nullptr ? 0 : static_cast<uint8_t>(uxSemaphoreGetCount(tx_credits_));
 }
 
 bool Link::receive(Frame &out, TickType_t timeout)
@@ -559,7 +570,6 @@ void Link::tx_task()
         if (xQueueReceive(tx_slot_q_, &slot, portMAX_DELAY) != pdTRUE) {
             continue;
         }
-        tx_busy_.store(true, std::memory_order_release);
 
         if (xSemaphoreTake(tx_mutex_, portMAX_DELAY) == pdTRUE) {
             build_tx_symbols(slot.data, tx_bit_ticks_, tx_bits_, tx_symbols_);
@@ -574,7 +584,7 @@ void Link::tx_task()
             }
         }
 
-        tx_busy_.store(false, std::memory_order_release);
+        xSemaphoreGive(tx_credits_);
 
         // Сообщаем ПК, когда освободилось 2 слота (пора доливать) или все 4 (канал полностью пуст)
         const uint8_t free_now = free_tx_slots();
@@ -596,43 +606,7 @@ void Link::rx_task()
     runs.reserve(3000);
     start.reserve(3000);
 
-    for (;;) {
-        uint32_t notify_bits = 0;
-	xTaskNotifyWait(0, UINT32_MAX, &notify_bits, portMAX_DELAY);
-
-        // Перезапускаем RMT как можно раньше, если транзакция завершилась по idle timeout
-        if (notify_bits & NOTIFY_RX_REARM) {
-            const esp_err_t err = arm_receiver();
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "arm_receiver failed: %s", esp_err_to_name(err));
-            }
-        }
-
-        // Выгружаем все символы из кольца ISR в поток интервалов runs
-        uint32_t tail = rx_ring_tail_.load(std::memory_order_relaxed);
-        const uint32_t head = rx_ring_head_.load(std::memory_order_acquire);
-
-        while (tail != head) {
-            const rmt_symbol_word_t sym = rx_ring_[tail & kRxRingMask];
-            ++tail;
-
-            if (sym.val == 0) {
-                // Маркер тишины (is_last): дописываем паузу, чтобы закрыть хвостовые биты '0'
-                append_phase(runs, 0, idle_ticks_);
-                continue;
-            }
-            const uint32_t d0 = (sym.duration0 == 0) ? idle_ticks_ : sym.duration0;
-            append_phase(runs, sym.level0, d0);
-            if (sym.duration1 > 0) {
-                append_phase(runs, sym.level1, sym.duration1);
-            } else if (sym.duration0 > 0) {
-                // Второй полусимвол = 0 означает аппаратный конец по таймауту
-                append_phase(runs, sym.level1, idle_ticks_);
-            }
-        }
-        rx_ring_tail_.store(tail, std::memory_order_release);
-
-        // Потоковый поиск кадров в накопленных интервалах
+    const auto decode_available = [&](bool ended) {
         while (!runs.empty()) {
             start.resize(runs.size());
             uint32_t t = 0;
@@ -657,15 +631,16 @@ void Link::rx_task()
                 if (st == DecodeStatus::Ok) {
                     if (is_probe) {
                         xQueueSend(rx_probe_q_, &p, 0);
-                    } else {
+                    } else if (xQueueSend(rx_frame_q_, &f, 0) == pdTRUE) {
                         frames_ok_.fetch_add(1, std::memory_order_relaxed);
-                        xQueueSend(rx_frame_q_, &f, 0);
+                    } else {
+                        rx_queue_drops_.fetch_add(1, std::memory_order_relaxed);
                     }
                     runs.erase(runs.begin(), runs.begin() + static_cast<ptrdiff_t>(consumed));
                     decoded_any = true;
                     break;
                 }
-		if (st == DecodeStatus::NeedMoreData) {
+                if (st == DecodeStatus::NeedMoreData && !ended) {
                     need_more = true;
                     keep_from = s;
                     break;
@@ -692,6 +667,42 @@ void Link::rx_task()
             }
             break;
         }
+        if (ended) runs.clear();
+    };
+
+    bool rearm = false;
+    uint32_t handled_overflows = 0;
+    for (;;) {
+        uint32_t notify_bits = 0;
+        xTaskNotifyWait(0, UINT32_MAX, &notify_bits, rearm ? 1 : portMAX_DELAY);
+        rearm = rearm || (notify_bits & NOTIFY_RX_REARM);
+        if (rearm) {
+            rearm = arm_receiver() != ESP_OK;
+        }
+
+        uint32_t tail = rx_ring_tail_.load(std::memory_order_relaxed);
+        const uint32_t head = rx_ring_head_.load(std::memory_order_acquire);
+        const auto overflows = rx_overflows_.load(std::memory_order_relaxed);
+        if (overflows != handled_overflows) {
+            runs.clear();
+            handled_overflows = overflows;
+            rx_ring_tail_.store(head, std::memory_order_release);
+            continue;
+        }
+        while (tail != head) {
+            const rmt_symbol_word_t sym = rx_ring_[tail & kRxRingMask];
+            ++tail;
+            if (sym.val == 0) {
+                // A timeout terminates the transaction. Never synthesize data or join its tail
+                // to the next capture.
+                decode_available(true);
+                continue;
+            }
+            append_phase(runs, sym.level0, sym.duration0);
+            append_phase(runs, sym.level1, sym.duration1);
+        }
+        rx_ring_tail_.store(tail, std::memory_order_release);
+        decode_available(false);
     }
 }
 

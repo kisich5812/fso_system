@@ -26,6 +26,15 @@ bool TxQueue::cancel(std::uint64_t tag) {
 std::vector<TransportEvent> TxQueue::poll(TransportTime now) {
     auto events = transport_.poll(now);
     for (const auto& event : events) {
+        if (event.type == TransportEventType::link_state) {
+            if (event.optical_state != optical_state_) {
+                free_slots_.reset();
+                next_query_at_ = now;
+            }
+            optical_state_ = event.optical_state;
+            optical_state_at_ = now;
+            continue;
+        }
         if (event.type != TransportEventType::buffer_status) continue;
         if (!awaiting_status_ || event.request_id != *awaiting_status_ || event.free_slots > kDeviceSlots) {
             ++stats_.ignored_statuses;
@@ -35,7 +44,8 @@ std::vector<TransportEvent> TxQueue::poll(TransportTime now) {
         }
         awaiting_status_.reset();
         free_slots_ = event.free_slots;
-        next_query_at_ = now + config_.status_interval;
+        next_query_at_ = now + (optical_state_ == OpticalState::searching
+            ? std::chrono::milliseconds(100) : config_.status_interval);
     }
     if (awaiting_status_ && now - requested_at_ >= config_.status_timeout) {
         awaiting_status_.reset();
@@ -43,7 +53,8 @@ std::vector<TransportEvent> TxQueue::poll(TransportTime now) {
         ++stats_.status_timeouts;
         next_query_at_ = now;
     }
-    if (!awaiting_status_ && free_slots_ && *free_slots_ >= kRefillBatchSize && pending() != 0) {
+    const bool searching = optical_state_ == OpticalState::searching;
+    if (!searching && !awaiting_status_ && free_slots_ && *free_slots_ >= kRefillBatchSize && pending() != 0) {
         const auto count = std::min(kRefillBatchSize, pending());
         // Invalidate the snapshot before touching TX; every batch needs a new one.
         free_slots_.reset();
@@ -60,7 +71,7 @@ std::vector<TransportEvent> TxQueue::poll(TransportTime now) {
         ++stats_.submitted_batches;
         next_query_at_ = now;
     }
-    const bool need_status = pending() != 0 || !free_slots_ || *free_slots_ != kDeviceSlots;
+    const bool need_status = searching || pending() != 0 || !free_slots_ || *free_slots_ != kDeviceSlots;
     if (need_status && !awaiting_status_ && now >= next_query_at_) {
         const auto id = next_request_id_;
         transport_.request_status(id); // Serialized after every previously submitted TX frame.
@@ -69,6 +80,10 @@ std::vector<TransportEvent> TxQueue::poll(TransportTime now) {
         if (++next_request_id_ == 0) ++next_request_id_;
     }
     return events;
+}
+
+OpticalState TxQueue::optical_state(TransportTime now) const noexcept {
+    return now - optical_state_at_ < std::chrono::seconds(3) ? optical_state_ : OpticalState::unknown;
 }
 
 bool TxQueue::drained() const noexcept {

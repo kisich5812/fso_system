@@ -34,6 +34,8 @@ public:
     std::optional<TransportTime> last_pong;
     std::uint32_t pending_ping = 0;
     int free_slots = -1;
+    OpticalState optical_state = OpticalState::unknown;
+    TransportTime optical_state_at{};
     explicit ObservedTransport(std::unique_ptr<ITransport> value) : inner(std::move(value)) {}
     void send_packet(const Codeword& value) override { inner->send_packet(value); }
     void request_status(std::uint32_t id) override { inner->request_status(id); }
@@ -44,6 +46,10 @@ public:
             if (event.type == TransportEventType::log && logger) logger(utf8(event.message));
             if (event.type == TransportEventType::pong && event.request_id == pending_ping) last_pong = now;
             if (event.type == TransportEventType::buffer_status && event.free_slots <= kDeviceSlots) free_slots = static_cast<int>(event.free_slots);
+            if (event.type == TransportEventType::link_state) {
+                optical_state = event.optical_state;
+                optical_state_at = now;
+            }
         }
         return events;
     }
@@ -262,6 +268,7 @@ void ConnectionWorker::tick() {
             stats.peer_alive = session_->peer_alive();
             stats.controller_responding = transport_->last_pong && now - *transport_->last_pong < std::chrono::seconds(5);
             stats.free_slots = transport_->free_slots;
+            if (now - transport_->optical_state_at < std::chrono::seconds(3)) stats.optical_state = transport_->optical_state;
             if (const auto* serial = dynamic_cast<SerialTransport*>(transport_->inner.get())) stats.parser = serial->parser_stats();
             const auto seconds = std::chrono::duration<double>(now - last_stats_).count();
             stats.tx_bytes_per_second = static_cast<double>(acknowledged_bytes_ - previous_tx_bytes_) / seconds;

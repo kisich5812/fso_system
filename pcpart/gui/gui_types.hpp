@@ -42,6 +42,7 @@ struct GuiStatistics {
     bool peer_alive = false;
     bool controller_responding = false;
     int free_slots = -1;
+    OpticalState optical_state = OpticalState::unknown;
     double tx_bytes_per_second = 0;
     double rx_bytes_per_second = 0;
 };

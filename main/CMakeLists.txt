@@ -15,3 +15,8 @@ idf_component_register(
                 optical_link
                 i2c_bus
                 lsm6ds3)
+
+option(FSO_HOST_USB_JTAG "Use native USB Serial/JTAG instead of CH343/UART0 for PC packets" OFF)
+if(FSO_HOST_USB_JTAG)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE FSO_HOST_USB_JTAG)
+endif()

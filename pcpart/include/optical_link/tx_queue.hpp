@@ -31,6 +31,7 @@ public:
     [[nodiscard]] std::vector<TransportEvent> poll(TransportTime now = TransportClock::now());
     [[nodiscard]] std::size_t pending() const noexcept { return priority_.size() + data_.size(); }
     [[nodiscard]] bool drained() const noexcept;
+    [[nodiscard]] OpticalState optical_state(TransportTime now) const noexcept;
     [[nodiscard]] const TxQueueStats& stats() const noexcept { return stats_; }
 private:
     ITransport& transport_;
@@ -43,6 +44,8 @@ private:
     TransportTime requested_at_{};
     TransportTime next_query_at_{};
     std::optional<std::size_t> free_slots_;
+    OpticalState optical_state_ = OpticalState::unknown;
+    TransportTime optical_state_at_{};
     TxQueueStats stats_;
 };
 

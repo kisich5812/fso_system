@@ -859,7 +859,7 @@ void TrackerFsm::run_wait_to_be_found()
                 ESP_LOGI(TAG, "L1: peer locked onto us (self_locked=%d)", self_locked_ ? 1 : 0);
                 if (self_locked_) {
                     send_lora_msg(LoraMsgType::LockConfirm);
-                    state_.store(TrackState::Locked, std::memory_order_relaxed);
+                    enter_locked();
                 } else {
                     // Теперь наша очередь искать соседа
                     state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
@@ -900,7 +900,11 @@ void TrackerFsm::run_scan_peer()
             const uint16_t y_u16 = norm_to_u16(y);
 
             (void)cfg_.galvo->set_position(x, y);
-            vTaskDelay(pdMS_TO_TICKS(cfg_.settle_ms));
+            if (cfg_.settle_ms != 0) {
+                // Round up and allow for the partial tick at the beginning of the wait.
+                const auto ticks = (static_cast<uint64_t>(cfg_.settle_ms) * configTICK_RATE_HZ + 999) / 1000;
+                vTaskDelay(static_cast<TickType_t>(ticks + 1));
+            }
 
             // По ТЗ светим дважды в каждую точку с координатами X (2 байта) и Y (2 байта)
             (void)cfg_.optical->send_probe(x_u16, y_u16);
@@ -930,7 +934,7 @@ void TrackerFsm::run_scan_peer()
                     send_lora_msg(LoraMsgType::LockConfirm);
 
                     if (peer_locked_) {
-                        state_.store(TrackState::Locked, std::memory_order_relaxed);
+                        enter_locked();
                     } else {
                         cfg_.optical->flush_probes();
                         state_.store(TrackState::WaitToBeFound, std::memory_order_relaxed);
@@ -947,8 +951,27 @@ void TrackerFsm::run_scan_peer()
     ESP_LOGW(TAG, "L1: grid sweep finished with no hit, repeating...");
 }
 
+void TrackerFsm::enter_locked()
+{
+    observed_rx_frames_ = cfg_.optical->frames_ok() + cfg_.optical->rx_queue_drops();
+    optical_rx_deadline_ = 0;
+    host_tx_seen_.store(false, std::memory_order_relaxed);
+    state_.store(TrackState::Locked, std::memory_order_relaxed);
+}
+
 void TrackerFsm::run_locked()
 {
+    constexpr int64_t kOpticalSilenceUs = 20'000'000;
+    const auto now = esp_timer_get_time();
+    const auto received = cfg_.optical->frames_ok() + cfg_.optical->rx_queue_drops();
+    const bool host_tx = host_tx_seen_.exchange(false, std::memory_order_relaxed);
+    if (received != observed_rx_frames_ || (host_tx && optical_rx_deadline_ == 0)) {
+        observed_rx_frames_ = received;
+        optical_rx_deadline_ = now + kOpticalSilenceUs;
+    } else if (optical_rx_deadline_ != 0 && now >= optical_rx_deadline_) {
+        request_realign();
+        return;
+    }
     // 1. Проверяем сдвиг установки по акселерометру/гироскопу
     if (cfg_.imu != nullptr && cfg_.imu->is_ready() && cfg_.imu->consume_motion_event()) {
         handle_imu_shift();

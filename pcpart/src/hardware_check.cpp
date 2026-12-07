@@ -36,6 +36,7 @@ struct HardwareCheck::Impl {
     std::uint32_t next_id = 0x80000000U;
     std::optional<std::uint32_t> ping_id;
     std::optional<std::uint32_t> status_id;
+    OpticalState optical_state = OpticalState::unknown;
     std::optional<TransportTime> started;
     TransportTime next_query{};
 
@@ -59,7 +60,7 @@ struct HardwareCheck::Impl {
         if (free > kDeviceSlots) return;
         result.buffer_status = true;
         ++result.status_samples;
-        result.observed_free_mask |= 1U << free;
+        if (optical_state != OpticalState::searching) result.observed_free_mask |= 1U << free;
     }
     void rx(const Codeword& word) {
         const auto decoded = decode_packet(word);
@@ -105,6 +106,7 @@ struct HardwareCheck::Impl {
         auto events = queue ? queue->poll(now) : transport.poll(now);
         for (const auto& event : events) {
             switch (event.type) {
+            case TransportEventType::link_state: optical_state = event.optical_state; break;
             case TransportEventType::pong:
                 if (ping_id && event.request_id == *ping_id) { result.uart_pong = true; ping_id.reset(); }
                 break;
