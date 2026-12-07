@@ -7,8 +7,10 @@
 
 namespace board {
 
+#define NEW_MODULE
+
 // Optical link (RMT TX/RX)
-#if defined(OLD_MODULE)
+#if defined(NEW_MODULE)
 inline constexpr gpio_num_t kTxGpio = GPIO_NUM_8;
 inline constexpr gpio_num_t kRxGpio = GPIO_NUM_18;
 #else
