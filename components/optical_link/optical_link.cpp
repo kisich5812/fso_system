@@ -390,7 +390,7 @@ esp_err_t Link::begin(const Config &cfg)
     idle_ticks_ = std::min<uint32_t>(IDLE_BITS * slowest_ticks, MAX_IDLE_TICKS);
 
     rx_cfg_ = {};
-    rx_cfg_.signal_range_min_ns = 1000;  // фильтр помех короче 1 мкс (бит на 125 кбит/с = 8 мкс)
+    rx_cfg_.signal_range_min_ns = 2500;  // фильтр помех короче 1 мкс (бит на 125 кбит/с = 8 мкс)
     rx_cfg_.signal_range_max_ns =
         static_cast<uint32_t>(static_cast<uint64_t>(idle_ticks_) * 1'000'000'000ULL / RMT_RESOLUTION_HZ);
     rx_cfg_.flags.en_partial_rx = 1;     // потоковый приём без зависания на непрерывном сигнале

@@ -917,23 +917,22 @@ void TrackerFsm::run_listen_ether()
 
 void TrackerFsm::run_wait_to_be_found()
 {
-    // Шлём "Найди меня" и сразу переводим SX1262 в непрерывный приём
-    send_lora_msg(LoraMsgType::FindMe);
+    // flags bit 0 = наш луч уже наведён на соседа (self_locked_)
+    const uint8_t find_flags = self_locked_ ? 1U : 0U;
+    send_lora_msg(LoraMsgType::FindMe, 0, 0, find_flags);
     (void)cfg_.lora->start_rx();
 
     int64_t window_end = esp_timer_get_time() + 250'000LL;
     while (esp_timer_get_time() < window_end) {
         optical::Probe probe;
         if (cfg_.optical->receive_probe(probe, 0)) {
-            // Забираем самый свежий зонд, если в очереди скопились дубли
             optical::Probe newer;
             while (cfg_.optical->receive_probe(newer, 0)) {
                 probe = newer;
             }
             ESP_LOGI(TAG, "L1: optical probe HIT! x=%u y=%u -> reporting via LoRa",
                      static_cast<unsigned>(probe.x), static_cast<unsigned>(probe.y));
-            send_lora_msg(LoraMsgType::SignalHit, probe.x, probe.y);
-            // Сразу возвращаемся в приём, чтобы не пропустить LockConfirm
+            send_lora_msg(LoraMsgType::SignalHit, probe.x, probe.y, find_flags);
             (void)cfg_.lora->start_rx();
             window_end = esp_timer_get_time() + 200'000LL;
         }
@@ -951,18 +950,32 @@ void TrackerFsm::run_wait_to_be_found()
                 peer_locked_ = true;
                 ESP_LOGI(TAG, "L1: peer locked onto us (self_locked=%d)", self_locked_ ? 1 : 0);
                 if (self_locked_) {
-                    send_lora_msg(LoraMsgType::LockConfirm);
-                    state_.store(TrackState::Locked, std::memory_order_relaxed);
+                    send_lora_msg(LoraMsgType::LockConfirm, 0, 0, 3U);
+                    enter_locked();
                 } else {
                     state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
                 }
                 return;
             }
-            if (type == LoraMsgType::FindMe && !self_locked_ && node_id_ > peer_id) {
-                ESP_LOGI(TAG, "L1: tie-break with 0x%08lX -> switching to ScanPeer",
-                         static_cast<unsigned long>(peer_id));
-                state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
-                return;
+            if (type == LoraMsgType::FindMe) {
+                if ((fl & 1U) != 0) {
+                    // Сосед уже навёлся на нас (мы просто пропустили его LockConfirm)
+                    peer_locked_ = true;
+                    if (self_locked_) {
+                        send_lora_msg(LoraMsgType::LockConfirm, 0, 0, 3U);
+                        enter_locked();
+                    } else {
+                        ESP_LOGI(TAG, "L1: peer already locked (via FIND_ME) -> switching to ScanPeer");
+                        state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
+                    }
+                    return;
+                }
+                if (!self_locked_ && node_id_ > peer_id) {
+                    ESP_LOGI(TAG, "L1: tie-break with 0x%08lX -> switching to ScanPeer",
+                             static_cast<unsigned long>(peer_id));
+                    state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
+                    return;
+                }
             }
         }
     }
@@ -1000,19 +1013,35 @@ void TrackerFsm::run_scan_peer()
             ESP_LOGI(TAG, "L1: LOCKED beam at (%.3f, %.3f) [raw %u, %u]",
                      lock_x, lock_y, static_cast<unsigned>(hx), static_cast<unsigned>(hy));
 
-            send_lora_msg(LoraMsgType::LockConfirm);
-            vTaskDelay(pdMS_TO_TICKS(25));
-            send_lora_msg(LoraMsgType::LockConfirm);
+            const uint8_t lock_flags = static_cast<uint8_t>(1U | (peer_locked_ ? 2U : 0U));
+            send_lora_msg(LoraMsgType::LockConfirm, 0, 0, lock_flags);
+
+            // Слушаем ответный LockConfirm вместо слепой паузы
+            (void)cfg_.lora->start_rx();
+            LoraRxPacket reply;
+            if (cfg_.lora->poll_rx(reply, 45)) {
+                LoraMsgType rtype;
+                uint32_t rpeer = 0;
+                uint16_t ra1 = 0, ra2 = 0;
+                uint8_t rfl = 0;
+                if (parse_lora_msg(reply, rtype, rpeer, ra1, ra2, rfl) &&
+                    rtype == LoraMsgType::LockConfirm) {
+                    peer_locked_ = true;
+                }
+            }
+
+            const uint8_t lock_flags2 = static_cast<uint8_t>(1U | (peer_locked_ ? 2U : 0U));
+            send_lora_msg(LoraMsgType::LockConfirm, 0, 0, lock_flags2);
 
             if (peer_locked_) {
-                state_.store(TrackState::Locked, std::memory_order_relaxed);
+                enter_locked();
             } else {
                 cfg_.optical->flush_probes();
                 state_.store(TrackState::WaitToBeFound, std::memory_order_relaxed);
             }
             return true;
         }
-        if (type == LoraMsgType::LockConfirm) {
+	if (type == LoraMsgType::LockConfirm) {
             peer_locked_ = true;
         }
         return false;
@@ -1080,16 +1109,28 @@ void TrackerFsm::run_locked()
             return;
         }
 
-        if (type == LoraMsgType::SignalLost || (type == LoraMsgType::ShiftAlert && fl != 0)) {
+	if (type == LoraMsgType::SignalLost || (type == LoraMsgType::ShiftAlert && fl != 0)) {
             ESP_LOGW(TAG, "L1: peer reported signal loss/large shift -> realigning");
             self_locked_ = false;
             peer_locked_ = false;
             state_.store(TrackState::ListenEther, std::memory_order_relaxed);
         } else if (type == LoraMsgType::FindMe) {
-            ESP_LOGW(TAG, "L1: peer restarted FIND_ME -> switching to ScanPeer");
-            self_locked_ = false;
-            peer_locked_ = false;
-            state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
+            if ((fl & 1U) != 0) {
+                // Сосед уже навёлся, но пропустил наш LockConfirm — подтверждаем и остаёмся в Locked
+                ESP_LOGI(TAG, "L1: peer missed LockConfirm -> resending LockConfirm");
+                send_lora_msg(LoraMsgType::LockConfirm, 0, 0, 3U);
+                (void)cfg_.lora->start_rx();
+            } else {
+                ESP_LOGW(TAG, "L1: peer restarted FIND_ME -> switching to ScanPeer");
+                self_locked_ = false;
+                peer_locked_ = false;
+                state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
+            }
+        } else if (type == LoraMsgType::LockConfirm) {
+            if ((fl & 2U) == 0) {
+                send_lora_msg(LoraMsgType::LockConfirm, 0, 0, 3U);
+                (void)cfg_.lora->start_rx();
+            }
         } else if (type == LoraMsgType::ShiftAlert) {
             ESP_LOGI(TAG, "L1: peer small shift compensated (dx=%d, dy=%d mdeg)",
                      static_cast<int>(static_cast<int16_t>(a1)),
