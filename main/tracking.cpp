@@ -544,13 +544,15 @@ esp_err_t LoraRadio::send(const uint8_t *data, size_t len, uint32_t timeout_ms)
     }
     if (err == ESP_OK) {
         if (xSemaphoreTake(dio1_sem_, pdMS_TO_TICKS(timeout_ms + 50)) != pdTRUE) {
-            set_standby();
+            (void)set_standby();
             err = ESP_ERR_TIMEOUT;
         } else {
             uint16_t irq = 0;
-            get_irq_status(irq);
-            clear_irq(kIrqAll);
-            err = (irq & kIrqTxDone) ? ESP_OK : ESP_ERR_TIMEOUT;
+            err = get_irq_status(irq);
+            (void)clear_irq(kIrqAll);
+            if (err == ESP_OK) {
+                err = (irq & kIrqTxDone) ? ESP_OK : ESP_ERR_TIMEOUT;
+            }
         }
     }
 
@@ -581,18 +583,18 @@ bool LoraRadio::receive(LoraRxPacket &out, uint32_t timeout_ms)
             break;
         }
 
-        if (xSemaphoreTake(dio1_sem_, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
-            set_standby();
+	if (xSemaphoreTake(dio1_sem_, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+            (void)set_standby();
             break;
         }
 
         uint16_t irq = 0;
         if (get_irq_status(irq) != ESP_OK) {
-            set_standby();
+            (void)set_standby();
             break;
         }
-        clear_irq(kIrqAll);
-        set_standby();
+        (void)clear_irq(kIrqAll);
+        (void)set_standby();
 
         if ((irq & kIrqRxDone) == 0 || (irq & kIrqCrcErr) != 0) {
             break;

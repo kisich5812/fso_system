@@ -598,7 +598,7 @@ void Link::rx_task()
 
     for (;;) {
         uint32_t notify_bits = 0;
-	xTaskNotifyWait(0, UINT32_MAX, &''notify_bits, portMAX_DELAY);
+	xTaskNotifyWait(0, UINT32_MAX, &notify_bits, portMAX_DELAY);
 
         // Перезапускаем RMT как можно раньше, если транзакция завершилась по idle timeout
         if (notify_bits & NOTIFY_RX_REARM) {
