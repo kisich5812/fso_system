@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "GalvoSystem.h"
 #include "I2cBus.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -11,7 +12,9 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "lsm6ds3_reg.h"
+#include "optical_link.h"
 
 namespace tracking {
 

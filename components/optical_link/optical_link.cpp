@@ -89,6 +89,18 @@ uint16_t crc16_probe(const uint8_t *data, size_t len)
     return crc;
 }
 
+void append_phase(std::vector<PulseRun> &runs, uint8_t level, uint32_t duration)
+{
+    if (duration == 0) {
+        return;
+    }
+    if (!runs.empty() && runs.back().level == level && runs.back().duration + duration <= MAX_IDLE_TICKS) {
+        runs.back().duration += duration;
+    } else {
+        runs.push_back({level, duration});
+    }
+}
+
 void bits_to_rmt_symbols(const std::vector<uint8_t> &bits, uint32_t bit_ticks,
                          std::vector<rmt_symbol_word_t> &symbols)
 {
@@ -144,18 +156,6 @@ void build_probe_symbols(uint16_t x, uint16_t y, uint32_t bit_ticks,
         bits.push_back(0);
     }
     bits_to_rmt_symbols(bits, bit_ticks, symbols);
-}
-
-void append_phase(std::vector<PulseRun> &runs, uint8_t level, uint32_t duration)
-{
-    if (duration == 0) {
-        return;
-    }
-    if (!runs.empty() && runs.back().level == level && runs.back().duration + duration <= MAX_IDLE_TICKS) {
-        runs.back().duration += duration;
-    } else {
-        runs.push_back({level, duration});
-    }
 }
 
 void build_tx_symbols(const uint8_t payload[PACKET_SIZE], uint32_t bit_ticks,
@@ -506,6 +506,7 @@ void Link::deinit()
     }
     rx_ring_head_.store(0, std::memory_order_relaxed);
     rx_ring_tail_.store(0, std::memory_order_relaxed);
+    tx_busy_.store(false, std::memory_order_relaxed);
     frames_ok_.store(0, std::memory_order_relaxed);
     rx_overflows_.store(0, std::memory_order_relaxed);
 }
@@ -530,7 +531,10 @@ uint8_t Link::free_tx_slots() const
     if (tx_slot_q_ == nullptr) {
         return 0;
     }
-    return static_cast<uint8_t>(uxQueueSpacesAvailable(tx_slot_q_));
+    const uint32_t queued = static_cast<uint32_t>(uxQueueMessagesWaiting(tx_slot_q_));
+    const uint32_t in_flight = tx_busy_.load(std::memory_order_acquire) ? 1U : 0U;
+    const uint32_t used = queued + in_flight;
+    return (used >= TX_SLOTS) ? 0 : static_cast<uint8_t>(TX_SLOTS - used);
 }
 
 bool Link::receive(Frame &out, TickType_t timeout)
@@ -555,15 +559,9 @@ void Link::tx_task()
         if (xQueueReceive(tx_slot_q_, &slot, portMAX_DELAY) != pdTRUE) {
             continue;
         }
+        tx_busy_.store(true, std::memory_order_release);
 
-        // Как только из очереди забрали пакет и освободилось ровно 2 слота —
-        // сигналим ПК, чтобы он долил следующие 2 пакета прямо во время текущей передачи.
-        const uint8_t free_after_pop = free_tx_slots();
-        if (free_after_pop == 2 && cfg_.on_tx_space != nullptr) {
-            cfg_.on_tx_space(free_after_pop, cfg_.on_tx_space_ctx);
-        }
-
-	if (xSemaphoreTake(tx_mutex_, portMAX_DELAY) == pdTRUE) {
+        if (xSemaphoreTake(tx_mutex_, portMAX_DELAY) == pdTRUE) {
             build_tx_symbols(slot.data, tx_bit_ticks_, tx_bits_, tx_symbols_);
             esp_err_t err = rmt_transmit(tx_chan_, encoder_, tx_symbols_.data(),
                                          tx_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
@@ -576,9 +574,12 @@ void Link::tx_task()
             }
         }
 
-        // Если очередь полностью опустела, сообщаем ПК актуальный статус (4 свободных слота)
-        if (uxQueueMessagesWaiting(tx_slot_q_) == 0 && cfg_.on_tx_space != nullptr) {
-            cfg_.on_tx_space(static_cast<uint8_t>(TX_SLOTS), cfg_.on_tx_space_ctx);
+        tx_busy_.store(false, std::memory_order_release);
+
+        // Сообщаем ПК, когда освободилось 2 слота (пора доливать) или все 4 (канал полностью пуст)
+        const uint8_t free_now = free_tx_slots();
+        if ((free_now == 2 || free_now == TX_SLOTS) && cfg_.on_tx_space != nullptr) {
+            cfg_.on_tx_space(free_now, cfg_.on_tx_space_ctx);
         }
     }
 }
@@ -597,7 +598,7 @@ void Link::rx_task()
 
     for (;;) {
         uint32_t notify_bits = 0;
-        xTaskNotifyWait(0, UINT32_MAX, ¬ify_bits, portMAX_DELAY);
+	xTaskNotifyWait(0, UINT32_MAX, &''notify_bits, portMAX_DELAY);
 
         // Перезапускаем RMT как можно раньше, если транзакция завершилась по idle timeout
         if (notify_bits & NOTIFY_RX_REARM) {

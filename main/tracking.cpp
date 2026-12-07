@@ -2,18 +2,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cmath>
 
 #include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
-#include "freertos/task.h"
-#include "GalvoSystem.h"
-#include "freertos/task.h"
-#include "optical_link.h"
-#include <cmath>
-#include "esp_mac.h"
 
 namespace tracking {
 namespace {
@@ -92,7 +88,7 @@ int32_t ImuSensor::i2c_read(void *handle, uint8_t reg, uint8_t *data, uint16_t l
     if (!self || !self->dev_ || !data || len == 0) {
         return -1;
     }
-    const esp_err_t err = i2c_master_transmit_receive(self->dev_, ®, 1, data, len, self->timeout_ms_);
+    const esp_err_t err = i2c_master_transmit_receive(self->dev_, &reg, 1, data, len, self->timeout_ms_);
     return (err == ESP_OK) ? 0 : -1;
 }
 
@@ -401,8 +397,7 @@ esp_err_t LoraRadio::init(const Config &cfg)
     ESP_RETURN_ON_ERROR(write_cmd(kCmdSetStandby, &stdby_rc, 1), TAG, "SetStandby failed");
 
     const uint8_t reg_dcdc = 0x01;
-    ESP_RETURN_ON_ERROR(write_cmd(kCmdSetRegulatorMode, ®_dcdc, 1), TAG, "SetRegulatorMode failed");
-
+    ESP_RETURN_ON_ERROR(write_cmd(kCmdSetRegulatorMode, &reg_dcdc, 1), TAG, "SetRegulatorMode failed");
     // 2. Опциональные DIO2 (RF switch) и DIO3 (TCXO 1.8В, задержка 5 мс)
     if (cfg_.use_dio2_rf_switch) {
         const uint8_t en = 0x01;

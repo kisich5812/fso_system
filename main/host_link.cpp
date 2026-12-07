@@ -340,10 +340,12 @@ void HostLink::handle_cobs_frame(ActivePort port, const uint8_t *encoded, size_t
             break;
         }
 
-        case Command::TxPacket: {
+	case Command::TxPacket: {
             if (payload_len == kMaxPayloadSize && cfg_.on_tx_packet != nullptr) {
                 const uint8_t free_slots = cfg_.on_tx_packet(payload, payload_len, req_id, cfg_.cb_ctx);
-                send_buffer_status(free_slots, req_id);
+                if (req_id != 0) {
+                    send_buffer_status(free_slots, req_id);
+                }
             }
             break;
         }

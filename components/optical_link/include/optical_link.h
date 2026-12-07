@@ -134,6 +134,7 @@ private:
     std::vector<uint8_t> tx_bits_;
     std::vector<rmt_symbol_word_t> tx_symbols_;
 
+    std::atomic<bool> tx_busy_{false};
     std::atomic<uint32_t> frames_ok_{0};
     std::atomic<uint32_t> rx_overflows_{0};
 };
