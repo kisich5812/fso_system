@@ -7,15 +7,17 @@
 
 namespace board {
 
-#define NEW_MODULE
+//#define NEW_MODULE
 
 // Optical link (RMT TX/RX)
 #if defined(NEW_MODULE)
 inline constexpr gpio_num_t kTxGpio = GPIO_NUM_8;
 inline constexpr gpio_num_t kRxGpio = GPIO_NUM_18;
+inline constexpr uint8_t kLsm6ds3Address = 0x6B;
 #else
 inline constexpr gpio_num_t kTxGpio = GPIO_NUM_18;
 inline constexpr gpio_num_t kRxGpio = GPIO_NUM_17;
+inline constexpr uint8_t kLsm6ds3Address = 0x6A;
 #endif
 
 // Shared I2C bus (MCP4725 DACs + LSM6DS3)
@@ -23,7 +25,6 @@ inline constexpr gpio_num_t kSdaGpio = GPIO_NUM_4;
 inline constexpr gpio_num_t kSclGpio = GPIO_NUM_5;
 inline constexpr uint8_t kDacAddressHigher = 0x61;
 inline constexpr uint8_t kDacAddressLower = 0x60;
-inline constexpr uint8_t kLsm6ds3Address = 0x6B;
 
 // SX1262 LoRa module (SPI)
 inline constexpr spi_host_device_t kSpiHostId = SPI2_HOST;

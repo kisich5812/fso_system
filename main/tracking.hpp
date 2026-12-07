@@ -111,6 +111,8 @@ public:
     bool receive(LoraRxPacket &out, uint32_t timeout_ms);
 
     [[nodiscard]] esp_err_t set_standby();
+    [[nodiscard]] esp_err_t start_rx();
+    bool poll_rx(LoraRxPacket &out, uint32_t wait_ms = 0);
 
 private:
     static constexpr size_t kMaxSpiBuf = 80;
@@ -124,6 +126,7 @@ private:
     [[nodiscard]] esp_err_t set_packet_params(uint8_t payload_len);
     [[nodiscard]] esp_err_t get_irq_status(uint16_t &irq);
     [[nodiscard]] esp_err_t clear_irq(uint16_t mask);
+    [[nodiscard]] esp_err_t start_rx_locked();
 
     Config cfg_{};
     spi_device_handle_t spi_ = nullptr;
@@ -133,6 +136,7 @@ private:
 
     uint8_t tx_buf_[kMaxSpiBuf] = {};
     uint8_t rx_buf_[kMaxSpiBuf] = {};
+    bool rx_active_ = false;
 };
 
 // Добавить в конец namespace tracking в main/tracking.hpp:
