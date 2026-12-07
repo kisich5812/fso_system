@@ -47,19 +47,19 @@ const RateSpec *find_rate_spec(Rate rate)
     return nullptr;
 }
 
-const RateSpec *match_rate_table(float measured_ticks)
+const RateSpec *match_rate_span(uint32_t span12, const Config &cfg)
 {
-    const RateSpec *best = nullptr;
-    float best_rel_err = RATE_TOLERANCE;
     for (const auto &spec : kSpeedTable) {
-        const float nominal = static_cast<float>(spec.bit_ticks);
-        const float rel_err = std::fabs(measured_ticks - nominal) / nominal;
-        if (rel_err <= best_rel_err) {
-            best_rel_err = rel_err;
-            best = &spec;
+        if (!cfg.auto_rx_rate && spec.rate != cfg.rate) {
+            continue;
+        }
+        const uint32_t nom = spec.bit_ticks * 12U;
+        const uint32_t tol = nom / 10U;
+        if (span12 >= nom - tol && span12 <= nom + tol) {
+            return &spec;
         }
     }
-    return best;
+    return nullptr;
 }
 
 // Аддитивный 15-битный LFSR-скремблер (x^15 + x^14 + 1, seed 0x4A80, самообратимый XOR).
@@ -219,12 +219,9 @@ DecodeStatus try_decode_at(const std::vector<PulseRun> &runs, const std::vector<
         return DecodeStatus::NeedMoreData;
     }
 
-    const float measured_T = static_cast<float>(start[s + 14] - start[s + 2]) / 12.0f;
-    const RateSpec *spec = match_rate_table(measured_T);
+    const uint32_t span12 = start[s + 14] - start[s + 2];
+    const RateSpec *spec = match_rate_span(span12, cfg);
     if (spec == nullptr) {
-        return DecodeStatus::NoMatch;
-    }
-    if (!cfg.auto_rx_rate && spec->rate != cfg.rate) {
         return DecodeStatus::NoMatch;
     }
 
@@ -446,12 +443,12 @@ esp_err_t Link::begin(const Config &cfg)
 
     tx_bits_.reserve(PREAMBLE_BITS + SYNC_BITS + WIRE_DATA_BITS + 1 + INTER_FRAME_GAP_BITS);
     tx_symbols_.reserve(tx_bits_.capacity() / 2 + 1);
-    idle_symbols_.assign(128, rmt_symbol_word_t{});
+    idle_symbols_.assign(64, rmt_symbol_word_t{});
     for (auto &s : idle_symbols_) {
         s.level0 = 1;
-        s.duration0 = tx_bit_ticks_;
+        s.duration0 = tx_bit_ticks_ * 2U;
         s.level1 = 0;
-        s.duration1 = tx_bit_ticks_;
+        s.duration1 = tx_bit_ticks_ * 2U;
     }
 
     // Задачи создаём ДО регистрации ISR, чтобы rx_task_handle_ уже был валиден
@@ -639,6 +636,9 @@ void Link::rx_task()
     runs.reserve(3000);
     start.reserve(3000);
 
+    Frame f;
+    Probe p;
+
     const auto decode_available = [&](bool ended) {
         while (!runs.empty()) {
             start.resize(runs.size());
@@ -656,8 +656,6 @@ void Link::rx_task()
                 if (runs[s].level != 1) {
                     continue;
                 }
-                Frame f;
-                Probe p;
                 bool is_probe = false;
                 size_t consumed = 0;
                 const DecodeStatus st = try_decode_at(runs, start, t, s, cfg_, f, p, is_probe, consumed);
@@ -679,7 +677,6 @@ void Link::rx_task()
                     break;
                 }
             }
-
             if (decoded_any) {
                 continue;
             }

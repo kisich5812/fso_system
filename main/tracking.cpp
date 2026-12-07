@@ -993,64 +993,45 @@ void TrackerFsm::run_scan_peer()
     const float dx = (cfg_.scan_max_x - cfg_.scan_min_x) / static_cast<float>(steps - 1);
     const float dy = (cfg_.scan_max_y - cfg_.scan_min_y) / static_cast<float>(steps - 1);
 
-    ESP_LOGI(TAG, "L1: scanning %ux%u grid...", static_cast<unsigned>(steps), static_cast<unsigned>(steps));
+    ESP_LOGI(TAG, "L1: scanning %ux%u grid (centroid mode)...",
+             static_cast<unsigned>(steps), static_cast<unsigned>(steps));
 
-    // Включаем непрерывный приём LoRa ОДИН раз на весь цикл сканирования
     (void)cfg_.lora->start_rx();
 
-    auto handle_rx = [&](uint32_t wait_ms) -> bool {
+    struct HitPoint {
+        uint16_t x;
+        uint16_t y;
+    };
+    constexpr size_t kMaxHits = 128;
+    HitPoint hits[kMaxHits];
+    size_t hit_count = 0;
+
+    auto collect_rx = [&](uint32_t wait_ms) {
         LoraRxPacket pkt;
-        if (!cfg_.lora->poll_rx(pkt, wait_ms)) {
-            return false;
-        }
-        LoraMsgType type;
-        uint32_t peer_id = 0;
-        uint16_t hx = 0, hy = 0;
-        uint8_t fl = 0;
-        if (!parse_lora_msg(pkt, type, peer_id, hx, hy, fl)) {
-            return false;
-        }
-        if (type == LoraMsgType::SignalHit) {
-            const float lock_x = u16_to_norm(hx);
-            const float lock_y = u16_to_norm(hy);
-            (void)cfg_.galvo->set_position(lock_x, lock_y);
-            self_locked_ = true;
-
-            ESP_LOGI(TAG, "L1: LOCKED beam at (%.3f, %.3f) [raw %u, %u]",
-                     lock_x, lock_y, static_cast<unsigned>(hx), static_cast<unsigned>(hy));
-
-            const uint8_t lock_flags = static_cast<uint8_t>(1U | (peer_locked_ ? 2U : 0U));
-            send_lora_msg(LoraMsgType::LockConfirm, 0, 0, lock_flags);
-
-            // Слушаем ответный LockConfirm вместо слепой паузы
-            (void)cfg_.lora->start_rx();
-            LoraRxPacket reply;
-            if (cfg_.lora->poll_rx(reply, 45)) {
-                LoraMsgType rtype;
-                uint32_t rpeer = 0;
-                uint16_t ra1 = 0, ra2 = 0;
-                uint8_t rfl = 0;
-                if (parse_lora_msg(reply, rtype, rpeer, ra1, ra2, rfl) &&
-                    rtype == LoraMsgType::LockConfirm) {
-                    peer_locked_ = true;
+        while (cfg_.lora->poll_rx(pkt, wait_ms)) {
+            wait_ms = 0;
+            LoraMsgType type;
+            uint32_t peer_id = 0;
+            uint16_t hx = 0, hy = 0;
+            uint8_t fl = 0;
+            if (!parse_lora_msg(pkt, type, peer_id, hx, hy, fl)) {
+                continue;
+            }
+            if (type == LoraMsgType::SignalHit) {
+                bool duplicate = false;
+                for (size_t i = 0; i < hit_count; ++i) {
+                    if (hits[i].x == hx && hits[i].y == hy) {
+                        duplicate = true;
+                        break;
+                    }
                 }
+                if (!duplicate && hit_count < kMaxHits) {
+                    hits[hit_count++] = HitPoint{hx, hy};
+                }
+            } else if (type == LoraMsgType::LockConfirm) {
+                peer_locked_ = true;
             }
-
-            const uint8_t lock_flags2 = static_cast<uint8_t>(1U | (peer_locked_ ? 2U : 0U));
-            send_lora_msg(LoraMsgType::LockConfirm, 0, 0, lock_flags2);
-
-            if (peer_locked_) {
-                enter_locked();
-            } else {
-                cfg_.optical->flush_probes();
-                state_.store(TrackState::WaitToBeFound, std::memory_order_relaxed);
-            }
-            return true;
         }
-	if (type == LoraMsgType::LockConfirm) {
-            peer_locked_ = true;
-        }
-        return false;
     };
 
     for (uint16_t row = 0; row < steps; ++row) {
@@ -1073,19 +1054,72 @@ void TrackerFsm::run_scan_peer()
             (void)cfg_.optical->send_probe(x_u16, y_u16);
             (void)cfg_.optical->send_probe(x_u16, y_u16);
 
-            // Неблокирующая проверка LoRa (радио продолжает слушать без разрыва)
-            if (handle_rx(0)) {
-                return;
-            }
+            collect_rx(0);
         }
     }
 
-    // Даём 60 мс долететь ответу, если попадание было в самом конце сетки
-    if (handle_rx(60)) {
+    // Даём 100 мс долететь хвостовым SignalHit от последних строк сетки
+    const int64_t tail_deadline = esp_timer_get_time() + 100'000LL;
+    while (esp_timer_get_time() < tail_deadline) {
+        collect_rx(15);
+    }
+
+    if (hit_count == 0) {
+        ESP_LOGW(TAG, "L1: grid sweep finished with no hit, repeating...");
         return;
     }
 
-    ESP_LOGW(TAG, "L1: grid sweep finished with no hit, repeating...");
+    uint64_t sum_x = 0;
+    uint64_t sum_y = 0;
+    uint16_t min_x = hits[0].x, max_x = hits[0].x;
+    uint16_t min_y = hits[0].y, max_y = hits[0].y;
+    for (size_t i = 0; i < hit_count; ++i) {
+        sum_x += hits[i].x;
+        sum_y += hits[i].y;
+        min_x = std::min(min_x, hits[i].x);
+        max_x = std::max(max_x, hits[i].x);
+        min_y = std::min(min_y, hits[i].y);
+        max_y = std::max(max_y, hits[i].y);
+    }
+
+    const uint16_t avg_x = static_cast<uint16_t>(sum_x / hit_count);
+    const uint16_t avg_y = static_cast<uint16_t>(sum_y / hit_count);
+    const float lock_x = u16_to_norm(avg_x);
+    const float lock_y = u16_to_norm(avg_y);
+
+    (void)cfg_.galvo->set_position(lock_x, lock_y);
+    self_locked_ = true;
+
+    ESP_LOGI(TAG, "L1: LOCKED centroid (%.3f, %.3f) from %u hits [x:%u..%u y:%u..%u]",
+             lock_x, lock_y, static_cast<unsigned>(hit_count),
+             static_cast<unsigned>(min_x), static_cast<unsigned>(max_x),
+             static_cast<unsigned>(min_y), static_cast<unsigned>(max_y));
+
+    const uint8_t lock_flags = static_cast<uint8_t>(1U | (peer_locked_ ? 2U : 0U));
+    send_lora_msg(LoraMsgType::LockConfirm, 0, 0, lock_flags);
+
+    (void)cfg_.lora->start_rx();
+    LoraRxPacket reply;
+    if (cfg_.lora->poll_rx(reply, 45)) {
+        LoraMsgType rtype;
+        uint32_t rpeer = 0;
+        uint16_t ra1 = 0, ra2 = 0;
+        uint8_t rfl = 0;
+        if (parse_lora_msg(reply, rtype, rpeer, ra1, ra2, rfl) &&
+            rtype == LoraMsgType::LockConfirm) {
+            peer_locked_ = true;
+        }
+    }
+
+    const uint8_t lock_flags2 = static_cast<uint8_t>(1U | (peer_locked_ ? 2U : 0U));
+    send_lora_msg(LoraMsgType::LockConfirm, 0, 0, lock_flags2);
+
+    if (peer_locked_) {
+        enter_locked();
+    } else {
+        cfg_.optical->flush_probes();
+        state_.store(TrackState::WaitToBeFound, std::memory_order_relaxed);
+    }
 }
 
 void TrackerFsm::enter_locked()
