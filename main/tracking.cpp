@@ -60,174 +60,6 @@ esp_err_t ensure_gpio_isr_service()
 
 }  // namespace
 
-// ============================ ImuSensor ============================
-
-ImuSensor::~ImuSensor()
-{
-    deinit();
-}
-
-int32_t ImuSensor::i2c_write(void *handle, uint8_t reg, const uint8_t *data, uint16_t len)
-{
-    auto *self = static_cast<ImuSensor *>(handle);
-    if (!self || !self->dev_ || len > 31) {
-        return -1;
-    }
-    uint8_t buf[32];
-    buf[0] = reg;
-    if (len > 0 && data != nullptr) {
-        std::memcpy(&buf[1], data, len);
-    }
-    const esp_err_t err = i2c_master_transmit(self->dev_, buf, static_cast<size_t>(len) + 1, self->timeout_ms_);
-    return (err == ESP_OK) ? 0 : -1;
-}
-
-int32_t ImuSensor::i2c_read(void *handle, uint8_t reg, uint8_t *data, uint16_t len)
-{
-    auto *self = static_cast<ImuSensor *>(handle);
-    if (!self || !self->dev_ || !data || len == 0) {
-        return -1;
-    }
-    const esp_err_t err = i2c_master_transmit_receive(self->dev_, &reg, 1, data, len, self->timeout_ms_);
-    return (err == ESP_OK) ? 0 : -1;
-}
-
-void ImuSensor::delay_ms(uint32_t ms)
-{
-    vTaskDelay(pdMS_TO_TICKS(ms));
-}
-
-void IRAM_ATTR ImuSensor::int1_isr(void *arg)
-{
-    static_cast<ImuSensor *>(arg)->motion_flag_.store(true, std::memory_order_release);
-}
-
-esp_err_t ImuSensor::init(const bus::I2cBus &i2c_bus, const Config &cfg)
-{
-    ESP_RETURN_ON_FALSE(i2c_bus.is_initialized(), ESP_ERR_INVALID_ARG, TAG, "I2C bus not initialized");
-
-    deinit();
-    timeout_ms_ = cfg.timeout_ms;
-    int1_gpio_ = cfg.int1_gpio;
-
-    ESP_RETURN_ON_ERROR(i2c_master_probe(i2c_bus.handle(), cfg.address, cfg.timeout_ms),
-                        TAG, "No LSM6DS3 ACK at 0x%02X", cfg.address);
-
-    i2c_device_config_t dev_cfg = {};
-    dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-    dev_cfg.device_address = cfg.address;
-    dev_cfg.scl_speed_hz = cfg.scl_speed_hz;
-    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(i2c_bus.handle(), &dev_cfg, &dev_),
-                        TAG, "Failed to add LSM6DS3 device");
-
-    ctx_.write_reg = &ImuSensor::i2c_write;
-    ctx_.read_reg = &ImuSensor::i2c_read;
-    ctx_.mdelay = &ImuSensor::delay_ms;
-    ctx_.handle = this;
-
-    uint8_t whoami = 0;
-    if (lsm6ds3_device_id_get(&ctx_, &whoami) != 0) {
-        deinit();
-        return ESP_FAIL;
-    }
-    if (whoami != LSM6DS3_ID && whoami != 0x6AU) {  // 0x69 = LSM6DS3, 0x6A = LSM6DS3TR-C
-        ESP_LOGE(TAG, "Unexpected LSM6DS3 WHO_AM_I: 0x%02X", whoami);
-        deinit();
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-
-    // Программный сброс
-    uint8_t rst = PROPERTY_ENABLE;
-    lsm6ds3_reset_set(&ctx_, PROPERTY_ENABLE);
-    for (int i = 0; i < 20 && rst; ++i) {
-        vTaskDelay(pdMS_TO_TICKS(5));
-        lsm6ds3_reset_get(&ctx_, &rst);
-    }
-
-    // Базовая конфигурация: BDU + auto-increment + XL 104Hz ±2g + Gyro 104Hz ±250dps
-    lsm6ds3_block_data_update_set(&ctx_, PROPERTY_ENABLE);
-    lsm6ds3_auto_increment_set(&ctx_, PROPERTY_ENABLE);
-    lsm6ds3_xl_full_scale_set(&ctx_, LSM6DS3_2g);
-    lsm6ds3_xl_data_rate_set(&ctx_, LSM6DS3_XL_ODR_104Hz);
-    lsm6ds3_gy_full_scale_set(&ctx_, LSM6DS3_250dps);
-    lsm6ds3_gy_data_rate_set(&ctx_, LSM6DS3_GY_ODR_104Hz);
-
-    // Настройка детектора сдвига (Wake-Up) и вывод на INT1
-    lsm6ds3_xl_hp_path_internal_set(&ctx_, LSM6DS3_USE_SLOPE);
-    lsm6ds3_wkup_dur_set(&ctx_, 1);
-    lsm6ds3_wkup_threshold_set(&ctx_, cfg.wakeup_threshold);
-    lsm6ds3_int_notification_set(&ctx_, LSM6DS3_INT_LATCHED);
-
-    lsm6ds3_int1_route_t route = {};
-    route.int1_wu = PROPERTY_ENABLE;
-    lsm6ds3_pin_int1_route_set(&ctx_, &route);
-
-    if (int1_gpio_ != GPIO_NUM_NC) {
-        gpio_config_t io = {};
-        io.pin_bit_mask = 1ULL << static_cast<uint32_t>(int1_gpio_);
-        io.mode = GPIO_MODE_INPUT;
-        io.pull_down_en = GPIO_PULLDOWN_ENABLE;
-        io.intr_type = GPIO_INTR_POSEDGE;
-        ESP_RETURN_ON_ERROR(gpio_config(&io), TAG, "IMU INT1 gpio_config failed");
-        ESP_RETURN_ON_ERROR(ensure_gpio_isr_service(), TAG, "GPIO ISR service failed");
-        ESP_RETURN_ON_ERROR(gpio_isr_handler_add(int1_gpio_, &ImuSensor::int1_isr, this),
-                            TAG, "IMU INT1 isr add failed");
-    }
-
-    ESP_LOGI(TAG, "LSM6DS3 ready (WHO_AM_I=0x%02X, addr=0x%02X, INT1=%d)",
-             whoami, cfg.address, static_cast<int>(int1_gpio_));
-    return ESP_OK;
-}
-
-void ImuSensor::deinit()
-{
-    if (int1_gpio_ != GPIO_NUM_NC) {
-        gpio_isr_handler_remove(int1_gpio_);
-        int1_gpio_ = GPIO_NUM_NC;
-    }
-    if (dev_ != nullptr) {
-        i2c_master_bus_rm_device(dev_);
-        dev_ = nullptr;
-    }
-    motion_flag_.store(false, std::memory_order_relaxed);
-}
-
-esp_err_t ImuSensor::read_sample(ImuSample &out) const
-{
-    ESP_RETURN_ON_FALSE(dev_ != nullptr, ESP_ERR_INVALID_STATE, TAG, "IMU not initialized");
-
-    int16_t raw_xl[3] = {};
-    int16_t raw_gy[3] = {};
-    if (lsm6ds3_acceleration_raw_get(&ctx_, raw_xl) != 0 ||
-        lsm6ds3_angular_rate_raw_get(&ctx_, raw_gy) != 0) {
-        return ESP_FAIL;
-    }
-
-    for (int i = 0; i < 3; ++i) {
-        out.accel_mg[i] = lsm6ds3_from_fs2g_to_mg(raw_xl[i]);
-        out.gyro_dps[i] = lsm6ds3_from_fs250dps_to_mdps(raw_gy[i]) * 0.001f;
-    }
-    return ESP_OK;
-}
-
-bool ImuSensor::consume_motion_event()
-{
-    if (dev_ == nullptr) {
-        return false;
-    }
-    const bool isr_triggered = motion_flag_.exchange(false, std::memory_order_acq_rel);
-    if (int1_gpio_ != GPIO_NUM_NC && !isr_triggered) {
-        return false;
-    }
-
-    // Чтение WAKE_UP_SRC сбрасывает защёлкнутое прерывание в чипе и подтверждает сдвиг
-    lsm6ds3_wake_up_src_t src = {};
-    if (lsm6ds3_wkup_src_get(&ctx_, &src) != 0) {
-        return isr_triggered;
-    }
-    return isr_triggered || (src.wu_ia != 0);
-}
-
 // ============================ LoraRadio (SX1262) ============================
 
 LoraRadio::~LoraRadio()
@@ -478,30 +310,6 @@ esp_err_t LoraRadio::init(const Config &cfg)
     return ESP_OK;
 }
 
-void LoraRadio::deinit()
-{
-    if (cfg_.dio1 != GPIO_NUM_NC && dio1_sem_ != nullptr) {
-        gpio_isr_handler_remove(cfg_.dio1);
-    }
-    if (spi_ != nullptr) {
-        spi_bus_remove_device(spi_);
-        spi_ = nullptr;
-    }
-    if (bus_owned_) {
-        spi_bus_free(cfg_.spi_host);
-        bus_owned_ = false;
-    }
-    if (dio1_sem_ != nullptr) {
-        vSemaphoreDelete(dio1_sem_);
-        dio1_sem_ = nullptr;
-    }
-    if (mutex_ != nullptr) {
-        vSemaphoreDelete(mutex_);
-        mutex_ = nullptr;
-    }
-    rx_active_ = false;    
-}
-
 esp_err_t LoraRadio::set_standby()
 {
     ESP_RETURN_ON_FALSE(spi_ != nullptr, ESP_ERR_INVALID_STATE, TAG, "SX1262 not initialized");
@@ -720,6 +528,30 @@ bool LoraRadio::poll_rx(LoraRxPacket &out, uint32_t wait_ms)
     return got_packet;
 }
 
+void LoraRadio::deinit()
+{
+    if (cfg_.dio1 != GPIO_NUM_NC && dio1_sem_ != nullptr) {
+        gpio_isr_handler_remove(cfg_.dio1);
+    }
+    if (spi_ != nullptr) {
+        spi_bus_remove_device(spi_);
+        spi_ = nullptr;
+    }
+    if (bus_owned_) {
+        spi_bus_free(cfg_.spi_host);
+        bus_owned_ = false;
+    }
+    if (dio1_sem_ != nullptr) {
+        vSemaphoreDelete(dio1_sem_);
+        dio1_sem_ = nullptr;
+    }
+    if (mutex_ != nullptr) {
+        vSemaphoreDelete(mutex_);
+        mutex_ = nullptr;
+    }
+    rx_active_ = false;
+}
+
 // ============================ TrackerFsm ============================
 
 namespace {
@@ -789,10 +621,11 @@ esp_err_t TrackerFsm::start(const Config &cfg)
 
     self_locked_ = false;
     peer_locked_ = false;
+    scan_seq_ = 0;
     realign_req_.store(false, std::memory_order_relaxed);
     state_.store(TrackState::ListenEther, std::memory_order_relaxed);
 
-    if (xTaskCreate(task_entry, "l1_tracker", 4096, this, 6, &task_) != pdPASS) {
+    if (xTaskCreatePinnedToCore(task_entry, "l1_tracker", 4096, this, 6, &task_, 0) != pdPASS) {
         state_.store(TrackState::Idle, std::memory_order_relaxed);
         return ESP_ERR_NO_MEM;
     }
@@ -922,117 +755,161 @@ void TrackerFsm::run_listen_ether()
 void TrackerFsm::run_wait_to_be_found()
 {
     cfg_.optical->set_idle_carrier(false);
-    // flags bit 0 = наш луч уже наведён на соседа (self_locked_)
     const uint8_t find_flags = self_locked_ ? 1U : 0U;
-    send_lora_msg(LoraMsgType::FindMe, 0, 0, find_flags);
-    (void)cfg_.lora->start_rx();
 
-    int64_t window_end = esp_timer_get_time() + 250'000LL;
-    while (esp_timer_get_time() < window_end) {
-        optical::Probe probe;
-        if (cfg_.optical->receive_probe(probe, 0)) {
-            optical::Probe newer;
-            while (cfg_.optical->receive_probe(newer, 0)) {
-                probe = newer;
-            }
-            ESP_LOGI(TAG, "L1: optical probe HIT! x=%u y=%u -> reporting via LoRa",
-                     static_cast<unsigned>(probe.x), static_cast<unsigned>(probe.y));
-            send_lora_msg(LoraMsgType::SignalHit, probe.x, probe.y, find_flags);
+    uint64_t sum_x = 0;
+    uint64_t sum_y = 0;
+    uint32_t hit_count = 0;
+    bool has_last_probe = false;
+    uint16_t last_probe_x = 0;
+    uint16_t last_probe_y = 0;
+
+    bool has_last_reply = false;
+    uint16_t last_reply_seq = 0;
+    uint16_t last_reply_x = 0;
+    uint16_t last_reply_y = 0;
+
+    // Лёгкий разброс периода FindMe по node_id, чтобы две станции не сталкивались в эфире
+    const int64_t findme_period_us = 500'000LL + static_cast<int64_t>(node_id_ & 0x7FU) * 1000LL;
+    int64_t next_findme_us = 0;
+
+    while (!realign_req_.load(std::memory_order_relaxed)) {
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us >= next_findme_us) {
+            send_lora_msg(LoraMsgType::FindMe, 0, 0, find_flags);
             (void)cfg_.lora->start_rx();
-            window_end = esp_timer_get_time() + 200'000LL;
+            next_findme_us = esp_timer_get_time() + findme_period_us;
+        }
+
+        // Молча копим все оптические зонды, не перебивая эфир на каждом попадании
+        optical::Probe probe;
+        while (cfg_.optical->receive_probe(probe, 0)) {
+            if (has_last_probe && probe.x == last_probe_x && probe.y == last_probe_y) {
+                continue;  // Отсекаем дубль из одной и той же точки сетки
+            }
+            has_last_probe = true;
+            last_probe_x = probe.x;
+            last_probe_y = probe.y;
+            sum_x += probe.x;
+            sum_y += probe.y;
+            ++hit_count;
+            // Пока нас сканируют — приглушаем FindMe и остаёмся в непрерывном приёме LoRa
+            next_findme_us = esp_timer_get_time() + 3'000'000LL;
         }
 
         LoraRxPacket pkt;
-        if (cfg_.lora->poll_rx(pkt, 5)) {
-            LoraMsgType type;
-            uint32_t peer_id = 0;
-            uint16_t a1 = 0, a2 = 0;
-            uint8_t fl = 0;
-            if (!parse_lora_msg(pkt, type, peer_id, a1, a2, fl)) {
-                continue;
+        if (!cfg_.lora->poll_rx(pkt, 5)) {
+            continue;
+        }
+
+        LoraMsgType type;
+        uint32_t peer_id = 0;
+        uint16_t a1 = 0, a2 = 0;
+        uint8_t fl = 0;
+        if (!parse_lora_msg(pkt, type, peer_id, a1, a2, fl)) {
+            continue;
+        }
+
+        if (type == LoraMsgType::ScanDone) {
+            // Забираем зонды, успевшие прилететь на самом хвосте прохода
+            while (cfg_.optical->receive_probe(probe, 0)) {
+                if (has_last_probe && probe.x == last_probe_x && probe.y == last_probe_y) {
+                    continue;
+                }
+                has_last_probe = true;
+                last_probe_x = probe.x;
+                last_probe_y = probe.y;
+                sum_x += probe.x;
+                sum_y += probe.y;
+                ++hit_count;
             }
-            if (type == LoraMsgType::LockConfirm) {
+
+            if (hit_count > 0) {
+                const uint16_t avg_x = static_cast<uint16_t>(sum_x / hit_count);
+                const uint16_t avg_y = static_cast<uint16_t>(sum_y / hit_count);
+                ESP_LOGI(TAG, "L1: scan #%u done -> sending centroid (%u, %u) from %lu hits",
+                         static_cast<unsigned>(a1),
+                         static_cast<unsigned>(avg_x),
+                         static_cast<unsigned>(avg_y),
+                         static_cast<unsigned long>(hit_count));
+
+                has_last_reply = true;
+                last_reply_seq = a1;
+                last_reply_x = avg_x;
+                last_reply_y = avg_y;
+                sum_x = 0;
+                sum_y = 0;
+                hit_count = 0;
+                has_last_probe = false;
+
+                send_lora_msg(LoraMsgType::SignalHit, avg_x, avg_y, find_flags);
+                (void)cfg_.lora->start_rx();
+                next_findme_us = esp_timer_get_time() + 1'000'000LL;
+            } else if (has_last_reply && a1 == last_reply_seq) {
+                // Повторный ScanDone того же прохода (наш прошлый SignalHit потерялся)
+                ESP_LOGI(TAG, "L1: scan #%u retry -> resending centroid (%u, %u)",
+                         static_cast<unsigned>(a1),
+                         static_cast<unsigned>(last_reply_x),
+                         static_cast<unsigned>(last_reply_y));
+                send_lora_msg(LoraMsgType::SignalHit, last_reply_x, last_reply_y, find_flags);
+                (void)cfg_.lora->start_rx();
+                next_findme_us = esp_timer_get_time() + 1'000'000LL;
+            } else {
+                ESP_LOGI(TAG, "L1: scan #%u done with 0 hits -> waiting next pass",
+                         static_cast<unsigned>(a1));
+                next_findme_us = esp_timer_get_time() + 2'000'000LL;
+            }
+            continue;
+        }
+
+        if (type == LoraMsgType::LockConfirm) {
+            peer_locked_ = true;
+            ESP_LOGI(TAG, "L1: peer locked onto us (self_locked=%d)", self_locked_ ? 1 : 0);
+            if (self_locked_) {
+                send_lora_msg(LoraMsgType::LockConfirm, 0, 0, 3U);
+                enter_locked();
+            } else {
+                state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
+            }
+            return;
+        }
+
+        if (type == LoraMsgType::FindMe) {
+            if ((fl & 1U) != 0) {
                 peer_locked_ = true;
-                ESP_LOGI(TAG, "L1: peer locked onto us (self_locked=%d)", self_locked_ ? 1 : 0);
                 if (self_locked_) {
                     send_lora_msg(LoraMsgType::LockConfirm, 0, 0, 3U);
                     enter_locked();
                 } else {
+                    ESP_LOGI(TAG, "L1: peer already locked (via FIND_ME) -> switching to ScanPeer");
                     state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
                 }
                 return;
             }
-            if (type == LoraMsgType::FindMe) {
-                if ((fl & 1U) != 0) {
-                    // Сосед уже навёлся на нас (мы просто пропустили его LockConfirm)
-                    peer_locked_ = true;
-                    if (self_locked_) {
-                        send_lora_msg(LoraMsgType::LockConfirm, 0, 0, 3U);
-                        enter_locked();
-                    } else {
-                        ESP_LOGI(TAG, "L1: peer already locked (via FIND_ME) -> switching to ScanPeer");
-                        state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
-                    }
-                    return;
-                }
-                if (!self_locked_ && node_id_ > peer_id) {
-                    ESP_LOGI(TAG, "L1: tie-break with 0x%08lX -> switching to ScanPeer",
-                             static_cast<unsigned long>(peer_id));
-                    state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
-                    return;
-                }
+            if (!self_locked_ && node_id_ > peer_id) {
+                ESP_LOGI(TAG, "L1: tie-break with 0x%08lX -> switching to ScanPeer",
+                         static_cast<unsigned long>(peer_id));
+                state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
+                return;
             }
         }
     }
 }
 
-void TrackerFsm::run_scan_peer()
+bool TrackerFsm::sweep_grid_and_wait(uint16_t steps, uint32_t settle_us, uint8_t probes_per_point,
+                                     uint16_t &out_x, uint16_t &out_y)
 {
-    cfg_.optical->set_idle_carrier(false);
-    const uint16_t steps = std::max<uint16_t>(cfg_.grid_steps, 2);
+    steps = std::max<uint16_t>(steps, 2);
     const float dx = (cfg_.scan_max_x - cfg_.scan_min_x) / static_cast<float>(steps - 1);
     const float dy = (cfg_.scan_max_y - cfg_.scan_min_y) / static_cast<float>(steps - 1);
 
-    ESP_LOGI(TAG, "L1: scanning %ux%u grid (centroid mode)...",
-             static_cast<unsigned>(steps), static_cast<unsigned>(steps));
+    if (++scan_seq_ == 0) {
+        ++scan_seq_;
+    }
 
-    (void)cfg_.lora->start_rx();
-
-    struct HitPoint {
-        uint16_t x;
-        uint16_t y;
-    };
-    constexpr size_t kMaxHits = 128;
-    HitPoint hits[kMaxHits];
-    size_t hit_count = 0;
-
-    auto collect_rx = [&](uint32_t wait_ms) {
-        LoraRxPacket pkt;
-        while (cfg_.lora->poll_rx(pkt, wait_ms)) {
-            wait_ms = 0;
-            LoraMsgType type;
-            uint32_t peer_id = 0;
-            uint16_t hx = 0, hy = 0;
-            uint8_t fl = 0;
-            if (!parse_lora_msg(pkt, type, peer_id, hx, hy, fl)) {
-                continue;
-            }
-            if (type == LoraMsgType::SignalHit) {
-                bool duplicate = false;
-                for (size_t i = 0; i < hit_count; ++i) {
-                    if (hits[i].x == hx && hits[i].y == hy) {
-                        duplicate = true;
-                        break;
-                    }
-                }
-                if (!duplicate && hit_count < kMaxHits) {
-                    hits[hit_count++] = HitPoint{hx, hy};
-                }
-            } else if (type == LoraMsgType::LockConfirm) {
-                peer_locked_ = true;
-            }
-        }
-    };
+    ESP_LOGI(TAG, "L1: scanning %ux%u grid (pass #%u, settle=%lu us)...",
+             static_cast<unsigned>(steps), static_cast<unsigned>(steps),
+             static_cast<unsigned>(scan_seq_), static_cast<unsigned long>(settle_us));
 
     for (uint16_t row = 0; row < steps; ++row) {
         const float y = cfg_.scan_min_y + dy * static_cast<float>(row);
@@ -1040,7 +917,7 @@ void TrackerFsm::run_scan_peer()
 
         for (uint16_t col_i = 0; col_i < steps; ++col_i) {
             if (realign_req_.load(std::memory_order_relaxed)) {
-                return;
+                return false;
             }
 
             const uint16_t col = rev ? static_cast<uint16_t>(steps - 1 - col_i) : col_i;
@@ -1049,51 +926,59 @@ void TrackerFsm::run_scan_peer()
             const uint16_t y_u16 = norm_to_u16(y);
 
             (void)cfg_.galvo->set_position(x, y);
-            vTaskDelay(pdMS_TO_TICKS(cfg_.settle_ms));
+            if (settle_us > 0) {
+                esp_rom_delay_us(settle_us);
+            }
 
-            (void)cfg_.optical->send_probe(x_u16, y_u16);
-            (void)cfg_.optical->send_probe(x_u16, y_u16);
+            for (uint8_t p = 0; p < probes_per_point; ++p) {
+                (void)cfg_.optical->send_probe(x_u16, y_u16);
+            }
+        }
+        // Короткая уступка планировщику раз в строку (не даёт сработать WDT на Core 0)
+        vTaskDelay(1);
+    }
 
-            collect_rx(0);
+    // Сообщаем приёмнику об окончании прохода и ждём 500 мс (2 окна по 250 мс)
+    const uint32_t half_wait_ms = std::max<uint32_t>(cfg_.scan_reply_wait_ms / 2U, 100U);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        send_lora_msg(LoraMsgType::ScanDone, scan_seq_);
+        (void)cfg_.lora->start_rx();
+
+        const int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(half_wait_ms) * 1000LL;
+        while (esp_timer_get_time() < deadline) {
+            if (realign_req_.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            const uint32_t rem_ms = static_cast<uint32_t>((deadline - esp_timer_get_time()) / 1000LL);
+            LoraRxPacket pkt;
+            if (!cfg_.lora->poll_rx(pkt, std::min<uint32_t>(rem_ms, 20U))) {
+                continue;
+            }
+            LoraMsgType type;
+            uint32_t peer_id = 0;
+            uint16_t a1 = 0, a2 = 0;
+            uint8_t fl = 0;
+            if (!parse_lora_msg(pkt, type, peer_id, a1, a2, fl)) {
+                continue;
+            }
+            if (type == LoraMsgType::SignalHit) {
+                out_x = a1;
+                out_y = a2;
+                return true;
+            }
+            if (type == LoraMsgType::LockConfirm) {
+                peer_locked_ = true;
+            }
         }
     }
 
-    // Даём 100 мс долететь хвостовым SignalHit от последних строк сетки
-    const int64_t tail_deadline = esp_timer_get_time() + 100'000LL;
-    while (esp_timer_get_time() < tail_deadline) {
-        collect_rx(15);
-    }
+    return false;
+}
 
-    if (hit_count == 0) {
-        ESP_LOGW(TAG, "L1: grid sweep finished with no hit, repeating...");
-        return;
-    }
-
-    uint64_t sum_x = 0;
-    uint64_t sum_y = 0;
-    uint16_t min_x = hits[0].x, max_x = hits[0].x;
-    uint16_t min_y = hits[0].y, max_y = hits[0].y;
-    for (size_t i = 0; i < hit_count; ++i) {
-        sum_x += hits[i].x;
-        sum_y += hits[i].y;
-        min_x = std::min(min_x, hits[i].x);
-        max_x = std::max(max_x, hits[i].x);
-        min_y = std::min(min_y, hits[i].y);
-        max_y = std::max(max_y, hits[i].y);
-    }
-
-    const uint16_t avg_x = static_cast<uint16_t>(sum_x / hit_count);
-    const uint16_t avg_y = static_cast<uint16_t>(sum_y / hit_count);
-    const float lock_x = u16_to_norm(avg_x);
-    const float lock_y = u16_to_norm(avg_y);
-
+void TrackerFsm::finish_scan_lock(float lock_x, float lock_y)
+{
     (void)cfg_.galvo->set_position(lock_x, lock_y);
     self_locked_ = true;
-
-    ESP_LOGI(TAG, "L1: LOCKED centroid (%.3f, %.3f) from %u hits [x:%u..%u y:%u..%u]",
-             lock_x, lock_y, static_cast<unsigned>(hit_count),
-             static_cast<unsigned>(min_x), static_cast<unsigned>(max_x),
-             static_cast<unsigned>(min_y), static_cast<unsigned>(max_y));
 
     const uint8_t lock_flags = static_cast<uint8_t>(1U | (peer_locked_ ? 2U : 0U));
     send_lora_msg(LoraMsgType::LockConfirm, 0, 0, lock_flags);
@@ -1122,24 +1007,68 @@ void TrackerFsm::run_scan_peer()
     }
 }
 
+void TrackerFsm::run_scan_peer()
+{
+    cfg_.optical->set_idle_carrier(false);
+
+    uint16_t hx = 0;
+    uint16_t hy = 0;
+
+    // 1. Базовый быстрый проход 20x20 (~1.8 с)
+    if (sweep_grid_and_wait(cfg_.coarse_grid_steps, cfg_.coarse_settle_us, 2, hx, hy)) {
+        const float lock_x = u16_to_norm(hx);
+        const float lock_y = u16_to_norm(hy);
+        ESP_LOGI(TAG, "L1: LOCKED via 20x20 centroid at (%.3f, %.3f) [raw %u, %u]",
+                 lock_x, lock_y, static_cast<unsigned>(hx), static_cast<unsigned>(hy));
+        finish_scan_lock(lock_x, lock_y);
+        return;
+    }
+
+    if (realign_req_.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    // 2. Продвинутый плотный проход 50x50 (~6.5 с)
+    ESP_LOGW(TAG, "L1: 20x20 missed -> starting fine %ux%u scan...",
+             static_cast<unsigned>(cfg_.fine_grid_steps), static_cast<unsigned>(cfg_.fine_grid_steps));
+    if (sweep_grid_and_wait(cfg_.fine_grid_steps, cfg_.fine_settle_us, 1, hx, hy)) {
+        const float lock_x = u16_to_norm(hx);
+        const float lock_y = u16_to_norm(hy);
+        ESP_LOGI(TAG, "L1: LOCKED via 50x50 centroid at (%.3f, %.3f) [raw %u, %u]",
+                 lock_x, lock_y, static_cast<unsigned>(hx), static_cast<unsigned>(hy));
+        finish_scan_lock(lock_x, lock_y);
+        return;
+    }
+
+    ESP_LOGW(TAG, "L1: both sweeps finished with no hit, repeating...");
+}
+
 void TrackerFsm::enter_locked()
 {
-    observed_rx_frames_ = cfg_.optical->frames_ok() + cfg_.optical->rx_queue_drops();
-    optical_rx_deadline_ = 0;
-    host_tx_seen_.store(false, std::memory_order_relaxed);
+    locked_since_us_ = esp_timer_get_time();
+    cfg_.optical->reset_signal_timer();
     state_.store(TrackState::Locked, std::memory_order_relaxed);
     cfg_.optical->set_idle_carrier(true);
+    ESP_LOGI(TAG, "L1: LOCKED (idle carrier 11001100 active)");
 }
 
 void TrackerFsm::run_locked()
 {
-    if (cfg_.imu != nullptr && cfg_.imu->is_ready() && cfg_.imu->consume_motion_event()) {
-        handle_imu_shift();
-        if (state_.load(std::memory_order_relaxed) != TrackState::Locked) {
-            return;
-        }
+    // 1. Контроль обрыва оптики по пропаданию несущей / пакетов
+    const int64_t now_us = esp_timer_get_time();
+    const bool grace_passed = (now_us - locked_since_us_) >= static_cast<int64_t>(cfg_.lock_grace_ms) * 1000LL;
+    if (grace_passed && !cfg_.optical->has_signal(cfg_.signal_loss_ms)) {
+        ESP_LOGW(TAG, "L1: optical signal lost -> requesting realign");
+        self_locked_ = false;
+        peer_locked_ = false;
+        cfg_.optical->set_idle_carrier(false);
+        send_lora_msg(LoraMsgType::SignalLost);
+        cfg_.optical->flush_probes();
+        state_.store(TrackState::WaitToBeFound, std::memory_order_relaxed);
+        return;
     }
 
+    // 2. Слушаем служебные сообщения от соседа по LoRa
     LoraRxPacket pkt;
     if (cfg_.lora->poll_rx(pkt, 30)) {
         LoraMsgType type;
@@ -1150,14 +1079,13 @@ void TrackerFsm::run_locked()
             return;
         }
 
-	if (type == LoraMsgType::SignalLost || (type == LoraMsgType::ShiftAlert && fl != 0)) {
-            ESP_LOGW(TAG, "L1: peer reported signal loss/large shift -> realigning");
+        if (type == LoraMsgType::SignalLost) {
+            ESP_LOGW(TAG, "L1: peer lost signal -> switching to ScanPeer");
             self_locked_ = false;
             peer_locked_ = false;
-            state_.store(TrackState::ListenEther, std::memory_order_relaxed);
+            state_.store(TrackState::ScanPeer, std::memory_order_relaxed);
         } else if (type == LoraMsgType::FindMe) {
             if ((fl & 1U) != 0) {
-                // Сосед уже навёлся, но пропустил наш LockConfirm — подтверждаем и остаёмся в Locked
                 ESP_LOGI(TAG, "L1: peer missed LockConfirm -> resending LockConfirm");
                 send_lora_msg(LoraMsgType::LockConfirm, 0, 0, 3U);
                 (void)cfg_.lora->start_rx();
@@ -1172,52 +1100,7 @@ void TrackerFsm::run_locked()
                 send_lora_msg(LoraMsgType::LockConfirm, 0, 0, 3U);
                 (void)cfg_.lora->start_rx();
             }
-        } else if (type == LoraMsgType::ShiftAlert) {
-            ESP_LOGI(TAG, "L1: peer small shift compensated (dx=%d, dy=%d mdeg)",
-                     static_cast<int>(static_cast<int16_t>(a1)),
-                     static_cast<int>(static_cast<int16_t>(a2)));
         }
-    }
-}
-
-void TrackerFsm::handle_imu_shift()
-{
-    // Интегрируем угловую скорость с гироскопа за 100 мс (10 шагов по 10 мс)
-    constexpr int kSteps = 10;
-    constexpr float kDtSec = 0.01f;
-    float d_yaw_deg = 0.0f;
-    float d_pitch_deg = 0.0f;
-
-    for (int i = 0; i < kSteps; ++i) {
-        ImuSample s;
-        if (cfg_.imu->read_sample(s) == ESP_OK) {
-            // Оси Z (рыскание -> X зеркала) и X/Y (тангаж -> Y зеркала): при монтаже проверить знак/оси
-            d_yaw_deg += s.gyro_dps[2] * kDtSec;
-            d_pitch_deg += s.gyro_dps[1] * kDtSec;
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-
-    const bool need_realign = (std::fabs(d_yaw_deg) > cfg_.max_imu_corr_deg) ||
-                              (std::fabs(d_pitch_deg) > cfg_.max_imu_corr_deg);
-
-    const auto dx_mdeg = static_cast<uint16_t>(static_cast<int16_t>(std::lround(d_yaw_deg * 1000.0f)));
-    const auto dy_mdeg = static_cast<uint16_t>(static_cast<int16_t>(std::lround(d_pitch_deg * 1000.0f)));
-
-    if (!need_realign) {
-        const float nudge_x = d_yaw_deg * cfg_.deg_to_galvo_x;
-        const float nudge_y = d_pitch_deg * cfg_.deg_to_galvo_y;
-        (void)cfg_.galvo->nudge(nudge_x, nudge_y);
-        ESP_LOGI(TAG, "L1: IMU shift (yaw=%.2f, pitch=%.2f deg) -> galvo nudge (%.4f, %.4f)",
-                 d_yaw_deg, d_pitch_deg, nudge_x, nudge_y);
-        send_lora_msg(LoraMsgType::ShiftAlert, dx_mdeg, dy_mdeg, 0);
-    } else {
-        ESP_LOGW(TAG, "L1: large IMU shift (yaw=%.2f, pitch=%.2f deg) -> requesting realign",
-                 d_yaw_deg, d_pitch_deg);
-        send_lora_msg(LoraMsgType::ShiftAlert, dx_mdeg, dy_mdeg, 1);
-        self_locked_ = false;
-        peer_locked_ = false;
-        state_.store(TrackState::ListenEther, std::memory_order_relaxed);
     }
 }
 

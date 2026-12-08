@@ -157,7 +157,7 @@ esp_err_t HostLink::begin(const Config &cfg)
         prev_vprintf_ = esp_log_set_vprintf(&HostLink::log_vprintf_hook);
     }
 
-    if (xTaskCreate(rx_task_entry, "host_rx", 4096, this, 8, &rx_task_) != pdPASS) {
+    if (xTaskCreatePinnedToCore(rx_task_entry, "host_rx", 4096, this, 8, &rx_task_, 0) != pdPASS) {
         deinit();
         return ESP_ERR_NO_MEM;
     }
@@ -267,9 +267,27 @@ void HostLink::rx_task()
     uint8_t chunk[256];
 
     for (;;) {
-        const int count = cfg_.port == ActivePort::Uart0
-            ? uart_read_bytes(UART_NUM_0, chunk, sizeof(chunk), 1)
-            : usb_serial_jtag_read_bytes(chunk, sizeof(chunk), 1);
+        int count = 0;
+        if (cfg_.port == ActivePort::Uart0) {
+            size_t avail = 0;
+            if (uart_get_buffered_data_len(UART_NUM_0, &avail) == ESP_OK && avail > 0) {
+                const size_t to_read = (avail < sizeof(chunk)) ? avail : sizeof(chunk);
+                count = uart_read_bytes(UART_NUM_0, chunk, to_read, 0);
+            } else {
+                // Ждём первый байт (0% CPU в простое), затем сразу добираем всё, что уже в буфере
+                count = uart_read_bytes(UART_NUM_0, chunk, 1, 1);
+                if (count == 1 && uart_get_buffered_data_len(UART_NUM_0, &avail) == ESP_OK && avail > 0) {
+                    const size_t extra = (avail < sizeof(chunk) - 1) ? avail : (sizeof(chunk) - 1);
+                    const int more = uart_read_bytes(UART_NUM_0, chunk + 1, extra, 0);
+                    if (more > 0) {
+                        count += more;
+                    }
+                }
+            }
+        } else {
+            count = usb_serial_jtag_read_bytes(chunk, sizeof(chunk), 1);
+        }
+
         if (count > 0) {
             feed_bytes(cfg_.port, parser_, chunk, static_cast<size_t>(count));
         } else if (count < 0) {

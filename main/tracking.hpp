@@ -5,65 +5,15 @@
 #include <cstdint>
 
 #include "GalvoSystem.h"
-#include "I2cBus.h"
 #include "driver/gpio.h"
-#include "driver/i2c_master.h"
 #include "driver/spi_master.h"
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "lsm6ds3_reg.h"
 #include "optical_link.h"
 
 namespace tracking {
-
-// ============================ LSM6DS3 (IMU) ============================
-
-struct ImuSample {
-    float accel_mg[3] = {};   // X, Y, Z в милли-g
-    float gyro_dps[3] = {};   // X, Y, Z в град/с
-};
-
-class ImuSensor final {
-public:
-    struct Config {
-        uint8_t address = 0x6B;
-        uint32_t scl_speed_hz = 400'000;
-        int timeout_ms = 100;
-        gpio_num_t int1_gpio = GPIO_NUM_NC;  // GPIO_NUM_NC, если INT1 не разведён
-        uint8_t wakeup_threshold = 2;        // 1 LSB = FS_XL / 64 (~31 mg при ±2g)
-    };
-
-    ImuSensor() = default;
-    ~ImuSensor();
-
-    ImuSensor(const ImuSensor &) = delete;
-    ImuSensor &operator=(const ImuSensor &) = delete;
-
-    [[nodiscard]] esp_err_t init(const bus::I2cBus &i2c_bus, const Config &cfg);
-    void deinit();
-
-    bool is_ready() const { return dev_ != nullptr; }
-
-    // Читает текущие показания акселерометра и гироскопа.
-    [[nodiscard]] esp_err_t read_sample(ImuSample &out) const;
-
-    // Проверяет событие сдвига (флаг прерывания INT1 и регистр WAKE_UP_SRC).
-    bool consume_motion_event();
-
-private:
-    static int32_t i2c_write(void *handle, uint8_t reg, const uint8_t *data, uint16_t len);
-    static int32_t i2c_read(void *handle, uint8_t reg, uint8_t *data, uint16_t len);
-    static void delay_ms(uint32_t ms);
-    static void int1_isr(void *arg);
-
-    i2c_master_dev_handle_t dev_ = nullptr;
-    stmdev_ctx_t ctx_{};
-    int timeout_ms_ = 100;
-    gpio_num_t int1_gpio_ = GPIO_NUM_NC;
-    std::atomic<bool> motion_flag_{false};
-};
 
 // ============================ SX1262 (LoRa) ============================
 
@@ -104,10 +54,7 @@ public:
 
     bool is_ready() const { return spi_ != nullptr; }
 
-    // Отправляет служебный пакет (до 64 байт) и ждёт TxDone.
     [[nodiscard]] esp_err_t send(const uint8_t *data, size_t len, uint32_t timeout_ms = 500);
-
-    // Слушает эфир в течение timeout_ms. Возвращает true при приёме валидного пакета.
     bool receive(LoraRxPacket &out, uint32_t timeout_ms);
 
     [[nodiscard]] esp_err_t set_standby();
@@ -139,8 +86,6 @@ private:
     bool rx_active_ = false;
 };
 
-// Добавить в конец namespace tracking в main/tracking.hpp:
-
 // ============================ L1 Tracker FSM ============================
 
 enum class TrackState : uint8_t {
@@ -155,24 +100,26 @@ class TrackerFsm final {
 public:
     struct Config {
         galvo::GalvoSystem *galvo = nullptr;
-        ImuSensor *imu = nullptr;
         LoraRadio *lora = nullptr;
         optical::Link *optical = nullptr;
 
-        // Границы квадрата сканирования в нормализованных координатах [0.0..1.0]
+        // Границы квадрата сканирования [0.0..1.0]
         float scan_min_x = 0.25f;
         float scan_max_x = 0.75f;
         float scan_min_y = 0.25f;
         float scan_max_y = 0.75f;
-        uint16_t grid_steps = 21;       // Сетка 21x21 = 441 точка
-        uint32_t settle_ms = 3;         // Задержка успокоения зеркал после шага
-        uint32_t lora_listen_ms = 2000; // Первичное прослушивание эфира при старте
 
-        // Калибровка компенсации сдвига по гироскопу (подбирается на стенде):
-        // сколько нормализованных единиц ЦАП приходится на 1 градус поворота корпуса
-        float deg_to_galvo_x = -0.015f;
-        float deg_to_galvo_y = -0.015f;
-        float max_imu_corr_deg = 5.0f;  // Свыше этого угла -> повторное наведение
+        // Двухступенчатый поиск: быстрый 20x20, при промахе — плотный 50x50
+        uint16_t coarse_grid_steps = 20;
+        uint16_t fine_grid_steps = 50;
+        uint32_t coarse_settle_us = 2500;
+        uint32_t fine_settle_us = 1500;
+        uint32_t scan_reply_wait_ms = 500;
+        uint32_t lora_listen_ms = 2000;
+
+        // Контроль потери оптического сигнала в Locked
+        uint32_t signal_loss_ms = 600;
+        uint32_t lock_grace_ms = 1500;
     };
 
     TrackerFsm() = default;
@@ -188,16 +135,14 @@ public:
     TrackState state() const { return state_.load(std::memory_order_relaxed); }
     bool is_locked() const { return state() == TrackState::Locked; }
 
-    // Можно дёрнуть с верхнего уровня при длительной потере пакетов
     void request_realign();
-    void note_host_tx() { host_tx_seen_.store(true, std::memory_order_relaxed); }
 
 private:
     enum class LoraMsgType : uint8_t {
         FindMe = 0x01,
         SignalHit = 0x02,
         LockConfirm = 0x03,
-        ShiftAlert = 0x04,
+        ScanDone = 0x04,
         SignalLost = 0x05,
     };
 
@@ -207,10 +152,12 @@ private:
     void run_listen_ether();
     void run_wait_to_be_found();
     void run_scan_peer();
+    bool sweep_grid_and_wait(uint16_t steps, uint32_t settle_us, uint8_t probes_per_point,
+                             uint16_t &out_x, uint16_t &out_y);
+    void finish_scan_lock(float lock_x, float lock_y);
     void run_locked();
     void enter_locked();
 
-    void handle_imu_shift();
     void send_lora_msg(LoraMsgType type, uint16_t arg1 = 0, uint16_t arg2 = 0, uint8_t flags = 0);
     bool parse_lora_msg(const LoraRxPacket &pkt, LoraMsgType &type, uint32_t &peer_id,
                         uint16_t &arg1, uint16_t &arg2, uint8_t &flags) const;
@@ -224,10 +171,9 @@ private:
 
     std::atomic<TrackState> state_{TrackState::Idle};
     std::atomic<bool> realign_req_{false};
-    std::atomic<bool> host_tx_seen_{false};
-    uint32_t observed_rx_frames_ = 0;
-    int64_t optical_rx_deadline_ = 0;
 
+    int64_t locked_since_us_ = 0;
+    uint16_t scan_seq_ = 0;
     bool self_locked_ = false;  // Наш луч наведён на фотодиод соседа
     bool peer_locked_ = false;  // Луч соседа наведён на наш фотодиод
 };

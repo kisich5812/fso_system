@@ -13,8 +13,7 @@ idf_component_register(
 		hal
                 galvo_system
                 optical_link
-                i2c_bus
-                lsm6ds3)
+                i2c_bus)
 
 option(FSO_HOST_USB_JTAG "Use native USB Serial/JTAG instead of CH343/UART0 for PC packets" OFF)
 if(FSO_HOST_USB_JTAG)

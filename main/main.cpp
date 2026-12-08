@@ -31,12 +31,10 @@ constexpr host::ActivePort kHostPort = host::ActivePort::UsbJtag;
 constexpr host::ActivePort kHostPort = host::ActivePort::Uart0;  // CH343
 #endif
 constexpr uint32_t kLoraFreqHz = 868'000'000;
-constexpr gpio_num_t kImuInt1Gpio = GPIO_NUM_NC;  // Укажи пин, если INT1 LSM6DS3 разведён
 
 // Статические экземпляры (не на стеке задачи)
 bus::I2cBus s_i2c;
 galvo::GalvoSystem s_galvo;
-tracking::ImuSensor s_imu;
 tracking::LoraRadio s_lora;
 tracking::TrackerFsm s_tracker;
 optical::Link s_optical;
@@ -69,8 +67,6 @@ uint8_t on_host_tx_packet(const uint8_t *data, size_t len, uint32_t req_id, void
     const esp_err_t err = s_optical.enqueue_tx(data, 0);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "TX buffer full (req=%" PRIu32 ")", req_id);
-    } else {
-        s_tracker.note_host_tx();
     }
     return s_optical.free_tx_slots();
 }
@@ -143,13 +139,6 @@ void init_tracking_subsystem()
         return;
     }
 
-    tracking::ImuSensor::Config imu_cfg;
-    imu_cfg.address = board::kLsm6ds3Address;
-    imu_cfg.int1_gpio = kImuInt1Gpio;
-    if (s_imu.init(s_i2c, imu_cfg) != ESP_OK) {
-        ESP_LOGW(TAG, "LSM6DS3 init failed -> continuing without IMU stabilization");
-    }
-
     tracking::LoraRadio::Config lora_cfg;
     lora_cfg.spi_host = board::kSpiHostId;
     lora_cfg.mosi = board::kPinMosi;
@@ -167,7 +156,6 @@ void init_tracking_subsystem()
 
     tracking::TrackerFsm::Config trk_cfg;
     trk_cfg.galvo = &s_galvo;
-    trk_cfg.imu = s_imu.is_ready() ? &s_imu : nullptr;
     trk_cfg.lora = &s_lora;
     trk_cfg.optical = &s_optical;
     ESP_ERROR_CHECK(s_tracker.start(trk_cfg));
@@ -189,7 +177,7 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(s_optical.begin(opt_cfg));
 
     // 2. Мост принятых оптических пакетов на ПК
-    BaseType_t ok = xTaskCreate(optical_rx_bridge_task, "opt_rx_bridge", 4096, nullptr, 7, nullptr);
+    BaseType_t ok = xTaskCreatePinnedToCore(optical_rx_bridge_task, "opt_rx_bridge", 4096, nullptr, 7, nullptr, 0);
     ESP_ERROR_CHECK(ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 
     // 3. Связь с ПК через выбранный порт.
