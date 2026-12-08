@@ -16,6 +16,7 @@ struct TxQueueStats {
     std::uint64_t submitted_batches = 0;
     std::uint64_t status_timeouts = 0;
     std::uint64_t ignored_statuses = 0;
+    std::uint64_t empty_buffer_reports = 0; // Status replies or hints received while the PC has packets to send.
 };
 
 // Sole owner of transport.send_packet()/request_status(); do not mix direct

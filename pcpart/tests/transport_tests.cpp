@@ -169,6 +169,54 @@ void test_serial_adapter() {
     invalid_argument([&] { SerialTransport invalid(std::unique_ptr<IByteStream>{}); });
 }
 
+void test_serial_refill_writes_in_same_poll() {
+    auto fake = std::make_unique<FakeStream>();
+    auto* stream = fake.get();
+    stream->write_limit = 1024;
+    SerialTransport transport(std::move(fake));
+    TxQueue queue(transport);
+    const auto first = word(1);
+    const auto second = word(2);
+    const auto third = word(3);
+    require(queue.enqueue(first) && queue.enqueue(second) && queue.enqueue(third), "Queue serial refill");
+
+    FrameParser parser;
+    auto take_output = [&] {
+        auto frames = parser.feed(stream->output);
+        stream->output.clear();
+        return frames;
+    };
+    const auto now = TransportClock::now();
+    (void)queue.poll(now);
+    require(take_output() == std::vector<Frame>{{Command::buffer_status, 1, {}}}, "Write initial query immediately");
+
+    stream->inject(encode_frame({Command::buffer_status, 1, {1}}));
+    (void)queue.poll(now + 1ms);
+    require(take_output().empty(), "One free slot is insufficient for a refill");
+
+    stream->inject(encode_frame({Command::buffer_status, 0, {2}}));
+    (void)queue.poll(now + 2ms);
+    require(take_output() == std::vector<Frame>{{Command::buffer_status, 2, {}}}, "Write hinted query immediately");
+
+    stream->inject(encode_frame({Command::buffer_status, 2, {2}}));
+    (void)queue.poll(now + 3ms);
+    require(take_output() == std::vector<Frame>{{Command::tx_packet, 0, {first.begin(), first.end()}},
+        {Command::tx_packet, 0, {second.begin(), second.end()}}, {Command::buffer_status, 3, {}}},
+        "Write refill and following status query in the same poll");
+
+    stream->inject(encode_frame({Command::buffer_status, 3, {0}}));
+    stream->inject(encode_frame({Command::buffer_status, 0, {4}}));
+    (void)queue.poll(now + 4ms);
+    require(take_output() == std::vector<Frame>{{Command::buffer_status, 4, {}}} && queue.pending() == 1 &&
+        queue.stats().empty_buffer_reports == 1, "Count an empty buffer hint without using it as credit");
+
+    stream->inject(encode_frame({Command::buffer_status, 4, {4}}));
+    (void)queue.poll(now + 5ms);
+    require(take_output() == std::vector<Frame>{{Command::tx_packet, 0, {third.begin(), third.end()}},
+        {Command::buffer_status, 5, {}}} && queue.pending() == 0 && queue.stats().empty_buffer_reports == 2,
+        "Count an empty buffer reply and write the final packet immediately");
+}
+
 class FakeDevice final : public ITransport {
 public:
     std::deque<Codeword> slots;
@@ -458,6 +506,7 @@ int main() {
     try {
         test_framing();
         test_serial_adapter();
+        test_serial_refill_writes_in_same_poll();
         test_queue();
         test_status_timeout();
 #ifdef __linux__

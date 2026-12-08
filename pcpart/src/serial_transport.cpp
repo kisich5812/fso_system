@@ -33,7 +33,7 @@ void SerialTransport::ping(std::uint32_t id) {
     queue_frame({Command::ping, id, {}});
 }
 
-std::vector<TransportEvent> SerialTransport::poll(TransportTime /*now*/) {
+void SerialTransport::flush_tx() {
     // Bound work per call to allow reception and the caller's event loop to run.
     for (unsigned attempt = 0; attempt < 64 && !outgoing_.empty(); ++attempt) {
         const auto bytes = std::span<const Byte>(outgoing_.front()).subspan(write_offset_);
@@ -46,6 +46,10 @@ std::vector<TransportEvent> SerialTransport::poll(TransportTime /*now*/) {
             write_offset_ = 0;
         }
     }
+}
+
+std::vector<TransportEvent> SerialTransport::poll(TransportTime /*now*/) {
+    flush_tx();
     std::vector<TransportEvent> events;
     std::array<Byte, 1024> buffer{};
     for (unsigned attempt = 0; attempt < 16; ++attempt) {

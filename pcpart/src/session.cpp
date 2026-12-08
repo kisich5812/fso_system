@@ -638,5 +638,15 @@ bool ReliableSession::receiving() const noexcept { return impl_->incoming.has_va
 bool ReliableSession::peer_alive() const noexcept { return impl_->alive; }
 bool ReliableSession::drained() const noexcept { return !sending() && impl_->controls.empty() && impl_->queue.drained(); }
 const SessionStats& ReliableSession::stats() const noexcept { return impl_->counters; }
+SessionTxStatus ReliableSession::tx_status() const noexcept {
+    SessionTxStatus status{impl_->queue.stats(), impl_->queue.pending()};
+    const auto& out = impl_->outgoing;
+    if (out && out->phase == Impl::Phase::data) {
+        status.waiting_for_window_ack = std::all_of(
+            out->window.begin(), out->window.begin() + static_cast<std::ptrdiff_t>(out->window_count),
+            [](const Impl::Item& item) { return item.acked || (item.sent_at && !item.queued); });
+    }
+    return status;
+}
 
 } // namespace optical_link

@@ -58,6 +58,12 @@ struct SessionStats {
     std::uint64_t failed_sends = 0;
 };
 
+struct SessionTxStatus {
+    TxQueueStats queue;
+    std::size_t pending_packets = 0;
+    bool waiting_for_window_ack = false; // All remaining DATA in the window has been handed to transport.
+};
+
 // One active transfer per direction; both directions progress independently.
 // Owns TxQueue; do not send packets directly through the underlying transport.
 class ReliableSession {
@@ -75,6 +81,7 @@ public:
     [[nodiscard]] bool peer_alive() const noexcept;
     [[nodiscard]] bool drained() const noexcept;
     [[nodiscard]] const SessionStats& stats() const noexcept;
+    [[nodiscard]] SessionTxStatus tx_status() const noexcept;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

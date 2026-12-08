@@ -660,6 +660,12 @@ void MainWindow::onStatistics(const GuiStatistics& stats) {
     if (aligning) { slots_->setValue(0); slots_->setFormat(QStringLiteral("Передача приостановлена")); }
     else if (stats.free_slots >= 0) { slots_->setValue(4 - stats.free_slots); slots_->setFormat(QStringLiteral("Буфер: %v / 4")); }
     rates_->setText(QStringLiteral("TX %1/с    ·    RX %2/с").arg(size_text(static_cast<quint64>(stats.tx_bytes_per_second))).arg(size_text(static_cast<quint64>(stats.rx_bytes_per_second))));
+    rates_->setToolTip(QStringLiteral("TX учитывает байты, подтверждённые ACK за последний интервал обновления.\n"
+        "Очередь ПК: %1 пакетов\nОжидание ACK окна: %2\nACK отправлено / получено: %3 / %4\n"
+        "Таймауты BUFFER_STATUS: %5\nСообщения о пустом буфере при непустой очереди ПК: %6")
+        .arg(stats.tx.pending_packets).arg(stats.tx.waiting_for_window_ack ? QStringLiteral("да") : QStringLiteral("нет"))
+        .arg(stats.session.acks_sent).arg(stats.session.acks_received).arg(stats.tx.queue.status_timeouts)
+        .arg(stats.tx.queue.empty_buffer_reports));
 }
 void MainWindow::addLog(const QString& level, const QString& message) {
     log_->appendPlainText(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")) + QStringLiteral("  [") + level + QStringLiteral("]  ") + message.left(4096));

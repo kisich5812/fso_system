@@ -40,6 +40,7 @@ public:
     void send_packet(const Codeword& value) override { inner->send_packet(value); }
     void request_status(std::uint32_t id) override { inner->request_status(id); }
     void ping(std::uint32_t id) override { pending_ping = id; inner->ping(id); }
+    void flush_tx() override { inner->flush_tx(); }
     std::vector<TransportEvent> poll(TransportTime now = TransportClock::now()) override {
         auto events = inner->poll(now);
         for (const auto& event : events) {
@@ -92,6 +93,9 @@ void ConnectionWorker::openConnection(ConnectionSettings settings) {
         session_ = std::make_unique<ReliableSession>(*transport_);
         active_.clear();
         acknowledged_bytes_ = received_bytes_ = previous_tx_bytes_ = previous_rx_bytes_ = 0;
+        previous_session_stats_ = {};
+        previous_tx_queue_stats_ = {};
+        tx_stalled_ = false;
         last_stats_ = last_local_ping_ = TransportClock::now();
         transport_->ping(++ping_id_);
         timer_->start();
@@ -264,6 +268,7 @@ void ConnectionWorker::tick() {
         if (now - last_stats_ >= std::chrono::milliseconds(200)) {
             GuiStatistics stats;
             stats.session = session_->stats();
+            stats.tx = session_->tx_status();
             stats.transport = transport_->stats();
             stats.peer_alive = session_->peer_alive();
             stats.controller_responding = transport_->last_pong && now - *transport_->last_pong < std::chrono::seconds(5);
@@ -271,8 +276,30 @@ void ConnectionWorker::tick() {
             if (now - transport_->optical_state_at < std::chrono::seconds(3)) stats.optical_state = transport_->optical_state;
             if (const auto* serial = dynamic_cast<SerialTransport*>(transport_->inner.get())) stats.parser = serial->parser_stats();
             const auto seconds = std::chrono::duration<double>(now - last_stats_).count();
-            stats.tx_bytes_per_second = static_cast<double>(acknowledged_bytes_ - previous_tx_bytes_) / seconds;
+            const auto tx_bytes = acknowledged_bytes_ - previous_tx_bytes_;
+            stats.tx_bytes_per_second = static_cast<double>(tx_bytes) / seconds;
             stats.rx_bytes_per_second = static_cast<double>(received_bytes_ - previous_rx_bytes_) / seconds;
+            const bool stalled = session_->sending() && tx_bytes == 0;
+            const auto retries = stats.session.retransmissions - previous_session_stats_.retransmissions;
+            const auto timeouts = stats.tx.queue.status_timeouts - previous_tx_queue_stats_.status_timeouts;
+            const auto empty_reports = stats.tx.queue.empty_buffer_reports - previous_tx_queue_stats_.empty_buffer_reports;
+            if ((stalled && (!tx_stalled_ || empty_reports != 0)) || (tx_stalled_ && tx_bytes != 0) ||
+                retries != 0 || timeouts != 0) {
+                emit logLine(QStringLiteral("TX"), QStringLiteral(
+                    "%1 Б/с за %2 мс · очередь ПК %3 · свободно в ESP %4 · ожидание ACK окна %5 · наведение %6"
+                    " · за интервал TX %7, ACK %8, повторы %9, таймауты статуса %10, пустой буфер при очереди %11")
+                    .arg(stats.tx_bytes_per_second, 0, 'f', 0).arg(seconds * 1000, 0, 'f', 0)
+                    .arg(stats.tx.pending_packets)
+                    .arg(stats.free_slots < 0 ? QStringLiteral("?") : QString::number(stats.free_slots))
+                    .arg(stats.tx.waiting_for_window_ack ? QStringLiteral("да") : QStringLiteral("нет"))
+                    .arg(stats.optical_state == OpticalState::searching ? QStringLiteral("да") : QStringLiteral("нет"))
+                    .arg(stats.tx.queue.submitted_packets - previous_tx_queue_stats_.submitted_packets)
+                    .arg(stats.session.acks_received - previous_session_stats_.acks_received)
+                    .arg(retries).arg(timeouts).arg(empty_reports));
+            }
+            tx_stalled_ = stalled;
+            previous_session_stats_ = stats.session;
+            previous_tx_queue_stats_ = stats.tx.queue;
             previous_tx_bytes_ = acknowledged_bytes_;
             previous_rx_bytes_ = received_bytes_;
             last_stats_ = now;

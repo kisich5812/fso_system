@@ -45,6 +45,8 @@ public:
     virtual void request_status(std::uint32_t request_id) = 0;
     virtual void ping(std::uint32_t request_id) = 0;
     [[nodiscard]] virtual std::vector<TransportEvent> poll(TransportTime now = TransportClock::now()) = 0;
+    // Try to write queued output without waiting or consuming incoming events.
+    virtual void flush_tx() {}
     [[nodiscard]] virtual bool tx_idle() const noexcept = 0;
     [[nodiscard]] virtual const TransportStats& stats() const noexcept = 0;
 };

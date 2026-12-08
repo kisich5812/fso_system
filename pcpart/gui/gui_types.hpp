@@ -37,6 +37,7 @@ struct TransferUpdate {
 };
 struct GuiStatistics {
     SessionStats session;
+    SessionTxStatus tx;
     TransportStats transport;
     ParserStats parser;
     bool peer_alive = false;

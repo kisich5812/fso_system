@@ -36,7 +36,12 @@ std::vector<TransportEvent> TxQueue::poll(TransportTime now) {
             continue;
         }
         if (event.type != TransportEventType::buffer_status) continue;
-        if (!awaiting_status_ || event.request_id != *awaiting_status_ || event.free_slots > kDeviceSlots) {
+        const bool matches_query = awaiting_status_ && event.request_id == *awaiting_status_;
+        if ((matches_query || event.request_id == 0) && event.free_slots == kDeviceSlots &&
+            pending() != 0 && optical_state_ != OpticalState::searching) {
+            ++stats_.empty_buffer_reports;
+        }
+        if (!matches_query || event.free_slots > kDeviceSlots) {
             ++stats_.ignored_statuses;
             // Notifications are hints only, never credits. Request a fresh barrier snapshot.
             if (event.request_id == 0 && event.free_slots >= kRefillBatchSize) next_query_at_ = now;
@@ -78,6 +83,8 @@ std::vector<TransportEvent> TxQueue::poll(TransportTime now) {
         awaiting_status_ = id;
         requested_at_ = now;
         if (++next_request_id_ == 0) ++next_request_id_;
+        // Send the query and any preceding refill in this tick, in UART order.
+        transport_.flush_tx();
     }
     return events;
 }

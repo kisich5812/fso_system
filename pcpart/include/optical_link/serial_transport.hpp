@@ -28,6 +28,7 @@ public:
     void request_status(std::uint32_t request_id) override;
     void ping(std::uint32_t request_id) override;
     [[nodiscard]] std::vector<TransportEvent> poll(TransportTime now = TransportClock::now()) override;
+    void flush_tx() override;
     [[nodiscard]] bool tx_idle() const noexcept override { return outgoing_.empty(); }
     [[nodiscard]] const TransportStats& stats() const noexcept override { return stats_; }
     [[nodiscard]] const ParserStats& parser_stats() const noexcept { return parser_.stats(); }

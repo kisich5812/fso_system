@@ -46,6 +46,9 @@ private:
     quint64 received_bytes_ = 0;
     quint64 previous_tx_bytes_ = 0;
     quint64 previous_rx_bytes_ = 0;
+    SessionStats previous_session_stats_;
+    TxQueueStats previous_tx_queue_stats_;
+    bool tx_stalled_ = false;
     std::uint32_t ping_id_ = 0x70000000U;
     void tick();
     void process(SessionEvent event);
