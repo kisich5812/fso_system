@@ -104,10 +104,10 @@ public:
         optical::Link *optical = nullptr;
 
         // Границы квадрата сканирования [0.0..1.0]
-        float scan_min_x = 0.25f;
-        float scan_max_x = 0.75f;
-        float scan_min_y = 0.25f;
-        float scan_max_y = 0.75f;
+        float scan_min_x = 0.00f;
+        float scan_max_x = 1.00f;
+        float scan_min_y = 0.00f;
+        float scan_max_y = 1.00f;
 
         // Двухступенчатый поиск: быстрый 20x20, при промахе — плотный 50x50
         uint16_t coarse_grid_steps = 20;

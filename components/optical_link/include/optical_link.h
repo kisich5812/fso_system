@@ -149,6 +149,7 @@ private:
     std::atomic<bool> idle_carrier_{false};
     std::atomic<uint32_t> last_signal_tick_{0};
     std::atomic<bool> signal_seen_{false};
+    std::atomic<bool> probe_pending_{false};
 };
 
 }  // namespace optical

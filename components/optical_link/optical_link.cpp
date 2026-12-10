@@ -7,6 +7,7 @@
 #include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 
 namespace optical {
 namespace {
@@ -435,7 +436,7 @@ esp_err_t Link::begin(const Config &cfg)
 
     tx_bits_.reserve(PREAMBLE_BITS + SYNC_BITS + TOTAL_DATA_BITS + 1 + INTER_FRAME_GAP_BITS);
     tx_symbols_.reserve(tx_bits_.capacity() / 2 + 1);
-    idle_symbols_.assign(64, rmt_symbol_word_t{});
+    idle_symbols_.assign(32, rmt_symbol_word_t{});
     for (auto &s : idle_symbols_) {
         s.level0 = 1;
         s.duration0 = tx_bit_ticks_ * 2U;
@@ -521,6 +522,7 @@ void Link::deinit()
     idle_carrier_.store(false, std::memory_order_relaxed);
     last_signal_tick_.store(0, std::memory_order_relaxed);
     signal_seen_.store(false, std::memory_order_relaxed);
+    probe_pending_.store(false, std::memory_order_relaxed);
 }
 
 bool Link::has_signal(uint32_t max_age_ms) const
@@ -613,8 +615,12 @@ void Link::tx_task()
             continue;
         }
 
-        // Пока очередь пакетов пуста и лучи сведены — светим 0xAA блоками (~2 мс на 125 кбит/с)
+	// Пока очередь пакетов пуста — светим 0xCC блоками (~1 мс на 125 кбит/с)
         if (idle_on) {
+            if (probe_pending_.load(std::memory_order_acquire)) {
+                esp_rom_delay_us(50);
+                continue;
+            }
             if (xSemaphoreTake(tx_mutex_, 0) == pdTRUE) {
                 esp_err_t err = rmt_transmit(tx_chan_, encoder_, idle_symbols_.data(),
                                              idle_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
@@ -781,7 +787,9 @@ esp_err_t Link::send_probe(uint16_t x, uint16_t y, TickType_t timeout)
     if (!is_initialized() || tx_mutex_ == nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
+    probe_pending_.store(true, std::memory_order_release);
     if (xSemaphoreTake(tx_mutex_, timeout) != pdTRUE) {
+        probe_pending_.store(false, std::memory_order_release);
         return ESP_ERR_TIMEOUT;
     }
 
@@ -792,6 +800,7 @@ esp_err_t Link::send_probe(uint16_t x, uint16_t y, TickType_t timeout)
     if (err == ESP_OK) {
         err = rmt_tx_wait_all_done(tx_chan_, -1);
     }
+    probe_pending_.store(false, std::memory_order_release);
     xSemaphoreGive(tx_mutex_);
     return err;
 }

@@ -911,12 +911,15 @@ bool TrackerFsm::sweep_grid_and_wait(uint16_t steps, uint32_t settle_us, uint8_t
              static_cast<unsigned>(steps), static_cast<unsigned>(steps),
              static_cast<unsigned>(scan_seq_), static_cast<unsigned long>(settle_us));
 
+    cfg_.optical->set_idle_carrier(true);
+
     for (uint16_t row = 0; row < steps; ++row) {
         const float y = cfg_.scan_min_y + dy * static_cast<float>(row);
         const bool rev = (row & 1U) != 0;
 
         for (uint16_t col_i = 0; col_i < steps; ++col_i) {
             if (realign_req_.load(std::memory_order_relaxed)) {
+                cfg_.optical->set_idle_carrier(false);
                 return false;
             }
 
@@ -937,6 +940,8 @@ bool TrackerFsm::sweep_grid_and_wait(uint16_t steps, uint32_t settle_us, uint8_t
         // Короткая уступка планировщику раз в строку (не даёт сработать WDT на Core 0)
         vTaskDelay(1);
     }
+
+    cfg_.optical->set_idle_carrier(false);
 
     // Сообщаем приёмнику об окончании прохода и ждём 500 мс (2 окна по 250 мс)
     const uint32_t half_wait_ms = std::max<uint32_t>(cfg_.scan_reply_wait_ms / 2U, 100U);

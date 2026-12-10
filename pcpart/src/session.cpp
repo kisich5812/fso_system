@@ -12,6 +12,9 @@
 namespace optical_link {
 namespace {
 constexpr Byte version = 1;
+constexpr std::size_t kMaxInFlight = 128;   // 8 окон по 16 пакетов (~2.1 с конвейера на 125 кбит/с)
+constexpr std::size_t kMaxQueuedData = 6;   // Запас в TxQueue: буфер ESP не пустеет, а повторы уходят сразу
+
 enum class Kind : Byte { open = 1, ack = 2, close = 3, ping = 4, pong = 5, abort = 6 };
 enum class AckKind : Byte { open = 0, data = 1, close = 2 };
 enum class AbortReason : Byte { timeout = 1, invalid = 2, busy = 3, integrity = 4, size_limit = 5 };
@@ -90,8 +93,10 @@ struct ReliableSession::Impl {
     struct Item {
         std::uint16_t seq = 0;
         std::uint64_t token = 0;
+        std::uint64_t last_tx_order = 0;
         bool queued = false;
         bool acked = false;
+        bool fast_retransmit = false;
         unsigned attempts = 0;
         std::optional<TransportTime> sent_at;
     };
@@ -103,13 +108,14 @@ struct ReliableSession::Impl {
         std::size_t size = 0;
         std::size_t count = 0;
         std::uint16_t base = 0;
-        std::size_t window_start = 0;
-        std::size_t window_count = 0;
+        std::size_t base_index = 0;
+        std::size_t unacked_count = 0;
+        std::uint64_t next_tx_order = 0;
         std::size_t acknowledged_bytes = 0;
         Phase phase = Phase::open;
         Packet open_packet;
         Item control;
-        std::array<Item, kAckWindow> window{};
+        std::vector<Item> items;
         TransportTime progress_at{};
     };
     struct Incoming {
@@ -205,7 +211,7 @@ struct ReliableSession::Impl {
         auto& out = *outgoing;
         if (notify) abort(out.message.id, out.segment, AbortReason::timeout);
         cancel(out.control);
-        for (auto& item : out.window) cancel(item);
+        for (auto& item : out.items) cancel(item);
         event(SessionEventType::send_failed, out.message.id, out.message.content, out.message.name,
               out.acknowledged_bytes, out.message.data.size()).error = reason;
         queued_bytes -= out.message.data.size();
@@ -229,9 +235,10 @@ struct ReliableSession::Impl {
         out.phase = Phase::open;
         out.control = {};
         out.control.seq = out.base;
-        out.window = {};
-        out.window_start = 0;
-        out.window_count = 0;
+        out.items.clear();
+        out.base_index = 0;
+        out.unacked_count = out.count;
+        out.next_tx_order = 0;
         auto payload = prefix(Kind::open, out.message.id, out.segment);
         put(payload, out.message.data.size(), 8);
         put(payload, out.offset, 8);
@@ -244,22 +251,35 @@ struct ReliableSession::Impl {
         out.open_packet = {out.base, SessionType::open, out.message.content, std::move(payload)};
         out.progress_at = now;
     }
-    void initialize_window() {
+    void initialize_data() {
         auto& out = *outgoing;
         out.phase = Phase::data;
-        out.window_count = std::min(kAckWindow, out.count - out.window_start);
-        out.window = {};
-        for (std::size_t i = 0; i < out.window_count; ++i) out.window[i].seq = sequence(out.base, 1 + out.window_start + i);
+        out.base_index = 0;
+        out.unacked_count = out.count;
+        out.next_tx_order = 0;
+        out.items.assign(out.count, Item{});
+        for (std::size_t i = 0; i < out.count; ++i) {
+            out.items[i].seq = sequence(out.base, 1 + i);
+        }
     }
     void initialize_close() {
         auto& out = *outgoing;
         out.phase = Phase::close;
+        out.items.clear();
         out.control = {};
         out.control.seq = sequence(out.base, out.count + 1);
     }
     void acknowledge(Item& item) {
         cancel(item);
         item.acked = true;
+        item.fast_retransmit = false;
+    }
+    bool window_complete(const Incoming& in, std::size_t start) const {
+        const auto end = std::min(start + kAckWindow, in.received.size());
+        for (std::size_t i = start; i < end; ++i) {
+            if (!in.received[i]) return false;
+        }
+        return start < end;
     }
     void received_ack(const Packet& packet, Reader& reader, TransportTime now) {
         const auto id = reader.number(8);
@@ -280,7 +300,7 @@ struct ReliableSession::Impl {
             (out.control.attempts != 0 || out.control.queued)) {
             acknowledge(out.control);
             out.progress_at = now;
-            if (out.count != 0) initialize_window(); else initialize_close();
+            if (out.count != 0) initialize_data(); else initialize_close();
         } else if (kind == AckKind::close && out.phase == Phase::close && packet.sequence == out.control.seq &&
                    (out.control.attempts != 0 || out.control.queued)) {
             acknowledge(out.control);
@@ -295,32 +315,74 @@ struct ReliableSession::Impl {
                 outgoing.reset();
                 ++counters.completed_sends;
             }
-        } else if (kind == AckKind::data && out.phase == Phase::data && start == out.window_start &&
+        } else if (kind == AckKind::data && out.phase == Phase::data &&
+                   start < out.count && (start % kAckWindow == 0) &&
                    packet.sequence == sequence(out.base, 1 + start)) {
+            const auto win_len = std::min(kAckWindow, out.count - start);
             std::set<std::uint16_t> unique;
             for (std::size_t i = 0; i < count; ++i) {
                 const auto delta = static_cast<std::uint16_t>(numbers[i] - sequence(out.base, 1 + start));
-                if (delta >= out.window_count || !unique.insert(numbers[i]).second) { ++counters.protocol_errors; return; }
+                if (delta >= win_len || !unique.insert(numbers[i]).second) { ++counters.protocol_errors; return; }
             }
+
             bool changed = false;
+            std::uint64_t ack_max_order = 0;
             for (std::size_t i = 0; i < count; ++i) {
-                const auto index = static_cast<std::uint16_t>(numbers[i] - sequence(out.base, 1 + start));
-                auto& item = out.window[index];
+                const auto delta = static_cast<std::uint16_t>(numbers[i] - sequence(out.base, 1 + start));
+                const auto idx = start + delta;
+                auto& item = out.items[idx];
+                if (item.last_tx_order > ack_max_order) ack_max_order = item.last_tx_order;
                 if (!item.acked && (item.attempts != 0 || item.queued)) {
                     acknowledge(item);
-                    out.acknowledged_bytes += std::min(kPayloadSize, out.size - (start + index) * kPayloadSize);
+                    --out.unacked_count;
+                    out.acknowledged_bytes += std::min(kPayloadSize, out.size - idx * kPayloadSize);
                     changed = true;
                 }
             }
+
+            while (out.base_index < out.count && out.items[out.base_index].acked) {
+                ++out.base_index;
+            }
+
             if (changed) {
                 out.progress_at = now;
                 event(SessionEventType::send_progress, out.message.id, out.message.content, out.message.name,
                       out.acknowledged_bytes, out.message.data.size());
             }
-            if (std::all_of(out.window.begin(), out.window.begin() + static_cast<std::ptrdiff_t>(out.window_count),
-                            [](const Item& item) { return item.acked; })) {
-                out.window_start += out.window_count;
-                if (out.window_start == out.count) initialize_close(); else initialize_window();
+
+            if (out.unacked_count == 0) {
+                initialize_close();
+            } else if (ack_max_order != 0) {
+                // Канал строго FIFO: если подтверждён пакет, отправленный позже item, то item потерялся.
+                const auto limit = std::min(out.count, out.base_index + kMaxInFlight);
+                const auto first_win = (out.base_index / kAckWindow) * kAckWindow;
+                for (std::size_t win = first_win; win < limit; win += kAckWindow) {
+                    const auto win_end = std::min(out.count, win + kAckWindow);
+                    bool win_has_ack = false;
+                    bool win_probe_in_flight = false;
+                    for (std::size_t i = win; i < win_end; ++i) {
+                        const auto& it = out.items[i];
+                        if (it.acked) {
+                            win_has_ack = true;
+                        } else if (it.queued || it.fast_retransmit || it.last_tx_order > ack_max_order) {
+                            win_probe_in_flight = true;
+                        }
+                    }
+
+                    for (std::size_t i = win; i < win_end; ++i) {
+                        auto& it = out.items[i];
+                        if (it.acked || it.queued || !it.sent_at || it.last_tx_order == 0) continue;
+                        if (it.last_tx_order >= ack_max_order) continue;
+                        if (win_has_ack) {
+                            it.fast_retransmit = true;
+                        } else if (!win_probe_in_flight) {
+                            // Если по этому окну вообще не дошёл ACK, шлём 1 зонд, чтобы вытянуть полный ACK окна.
+                            it.fast_retransmit = true;
+                            win_probe_in_flight = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -413,10 +475,11 @@ struct ReliableSession::Impl {
         const auto start = index / kAckWindow * kAckWindow;
         in.dirty_windows.insert(start);
         if (!in.ack_at) in.ack_at = now + config.ack_delay;
-        if (++in.packets_since_ack >= kAckWindow) {
-            ack_window(start);
+        ++in.packets_since_ack;
+        if (window_complete(in, start) || in.packets_since_ack >= kAckWindow) {
+            while (!in.dirty_windows.empty()) ack_window(*in.dirty_windows.begin());
             in.packets_since_ack = 0;
-            if (in.dirty_windows.empty()) in.ack_at.reset();
+            in.ack_at.reset();
         }
     }
     void received_close(const Packet& packet, Reader& reader) {
@@ -508,17 +571,24 @@ struct ReliableSession::Impl {
             pending_submissions.erase(pending);
         }
         if (!outgoing || token == 0) return;
-        auto update = [&](Item& item) {
-            if (item.token != token || !item.queued) return;
+        auto update = [&](Item& item, bool is_data) -> bool {
+            if (item.token != token || !item.queued) return false;
             item.queued = false;
+            item.fast_retransmit = false;
             item.sent_at = now;
             ++item.attempts;
+            if (is_data) item.last_tx_order = ++outgoing->next_tx_order;
+            return true;
         };
-        update(outgoing->control);
-        for (auto& item : outgoing->window) update(item);
+        if (update(outgoing->control, false)) return;
+        const auto limit = std::min(outgoing->count, outgoing->base_index + kMaxInFlight);
+        for (std::size_t i = outgoing->base_index; i < limit; ++i) {
+            if (update(outgoing->items[i], true)) return;
+        }
     }
     bool schedule(Item& item, const Packet& packet, TransportTime now) {
-        if (item.acked || item.queued || (item.sent_at && now - *item.sent_at < config.retransmit_timeout)) return true;
+        if (item.acked || item.queued) return true;
+        if (item.sent_at && !item.fast_retransmit && now - *item.sent_at < config.retransmit_timeout) return true;
         if (item.attempts >= config.max_attempts) { fail_send("Packet retry limit exceeded"); return false; }
         const auto token = next_token;
         if (!queue.enqueue(encode_packet(packet), false, token)) return true;
@@ -526,6 +596,7 @@ struct ReliableSession::Impl {
         if (++next_token == 0) ++next_token;
         item.token = token;
         item.queued = true;
+        item.fast_retransmit = false;
         return true;
     }
     void pump(TransportTime now) {
@@ -547,13 +618,29 @@ struct ReliableSession::Impl {
             Packet close{out.control.seq, SessionType::close, ContentType::service, prefix(Kind::close, out.message.id, out.segment)};
             (void)schedule(out.control, close, now);
         } else {
-            for (std::size_t i = 0; i < out.window_count; ++i) {
-                auto& item = out.window[i];
-                if (item.acked || item.queued || (item.sent_at && now - *item.sent_at < config.retransmit_timeout)) continue;
-                const auto offset = (out.window_start + i) * kPayloadSize;
-                const auto data = std::span<const Byte>(out.message.data).subspan(out.offset + offset, std::min(kPayloadSize, out.size - offset));
+            const auto limit = std::min(out.count, out.base_index + kMaxInFlight);
+            auto enqueue_index = [&](std::size_t idx) -> bool {
+                auto& item = out.items[idx];
+                const auto offset = idx * kPayloadSize;
+                const auto data = std::span<const Byte>(out.message.data).subspan(
+                    out.offset + offset, std::min(kPayloadSize, out.size - offset));
                 Packet packet{item.seq, SessionType::data, out.message.content, {data.begin(), data.end()}};
-                if (!schedule(item, packet, now)) return;
+                return schedule(item, packet, now);
+            };
+
+            // Проход 1: потерянные пакеты (быстрый переповтор или таймаут) встраиваем первыми
+            for (std::size_t i = out.base_index; i < limit && queue.pending() < kMaxQueuedData; ++i) {
+                auto& item = out.items[i];
+                if (item.acked || item.queued || !item.sent_at) continue;
+                if (!item.fast_retransmit && now - *item.sent_at < config.retransmit_timeout) continue;
+                if (!enqueue_index(i)) return;
+            }
+
+            // Проход 2: новые пакеты непрерывно вперёд, пока в TxQueue меньше kMaxQueuedData
+            for (std::size_t i = out.base_index; i < limit && queue.pending() < kMaxQueuedData; ++i) {
+                auto& item = out.items[i];
+                if (item.acked || item.queued || item.sent_at) continue;
+                if (!enqueue_index(i)) return;
             }
         }
     }
@@ -642,9 +729,16 @@ SessionTxStatus ReliableSession::tx_status() const noexcept {
     SessionTxStatus status{impl_->queue.stats(), impl_->queue.pending()};
     const auto& out = impl_->outgoing;
     if (out && out->phase == Impl::Phase::data) {
-        status.waiting_for_window_ack = std::all_of(
-            out->window.begin(), out->window.begin() + static_cast<std::ptrdiff_t>(out->window_count),
-            [](const Impl::Item& item) { return item.acked || (item.sent_at && !item.queued); });
+        const auto limit = std::min(out->count, out->base_index + kMaxInFlight);
+        bool any_sendable = false;
+        for (std::size_t i = out->base_index; i < limit; ++i) {
+            const auto& item = out->items[i];
+            if (!item.acked && !item.queued && (!item.sent_at || item.fast_retransmit)) {
+                any_sendable = true;
+                break;
+            }
+        }
+        status.waiting_for_window_ack = !any_sendable && out->unacked_count != 0;
     }
     return status;
 }
