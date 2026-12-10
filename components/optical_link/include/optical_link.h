@@ -86,7 +86,8 @@ public:
     bool receive(Frame &out, TickType_t timeout);
 
     // L1-наведение: отправка и приём короткого зонда (X, Y) на текущей частоте канала
-    [[nodiscard]] esp_err_t send_probe(uint16_t x, uint16_t y, TickType_t timeout = pdMS_TO_TICKS(50));
+    [[nodiscard]] esp_err_t send_probe(uint16_t x, uint16_t y, uint8_t repeats = 1,
+                                       TickType_t timeout = pdMS_TO_TICKS(50));
     bool receive_probe(Probe &out, TickType_t timeout);
     void flush_probes();
 

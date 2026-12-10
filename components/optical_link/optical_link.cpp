@@ -16,6 +16,9 @@ constexpr const char *TAG = "optical";
 
 constexpr size_t RMT_MEM_SYMBOLS = 48;
 constexpr size_t PREAMBLE_BITS = 16;          // 0xAA 0xAA (10101010 10101010)
+constexpr size_t PROBE_PREAMBLE_BITS = 24;    // 10 байт 0xAA для прогрева RC-цепочки (4 мс на 20 кбит/с)
+constexpr Rate PROBE_RATE = Rate::Kbps20;
+constexpr uint32_t PROBE_BIT_TICKS = 200;     // 50 мкс/бит на 4 МГц (20 кбит/с)
 constexpr size_t SYNC_BITS = 16;              // 0xD391
 constexpr size_t TOTAL_DATA_BITS = PACKET_SIZE * 8;
 constexpr size_t INTER_FRAME_GAP_BITS = 6;
@@ -30,6 +33,29 @@ struct PulseRun {
     uint8_t level;
     uint32_t duration;  // в тиках 4 МГц (0.25 мкс)
 };
+
+// Расширенный код Хэмминга(8,4) с минимальным расстоянием d=4 (исправляет 1, ловит 2 ошибки на полубайт)
+constexpr uint8_t kHamming84[16] = {
+    0x00, 0x17, 0x2B, 0x3C, 0x4D, 0x5A, 0x66, 0x71,
+    0x8E, 0x99, 0xA5, 0xB2, 0xC3, 0xD4, 0xE8, 0xFF,
+};
+
+uint8_t hamming84_encode(uint8_t nibble)
+{
+    return static_cast<uint8_t>(kHamming84[nibble & 0x0FU] ^ 0x55U);  // XOR 0x55 держит баланс 0/1
+}
+
+bool hamming84_decode(uint8_t sym, uint8_t &nibble)
+{
+    sym ^= 0x55U;
+    for (uint8_t i = 0; i < 16; ++i) {
+        if (__builtin_popcount(static_cast<unsigned>(sym ^ kHamming84[i])) <= 1) {
+            nibble = i;
+            return true;
+        }
+    }
+    return false;
+}
 
 enum class DecodeStatus {
     NoMatch,
@@ -155,7 +181,7 @@ void build_probe_symbols(uint16_t x, uint16_t y, uint32_t bit_ticks,
     raw[5] = static_cast<uint8_t>(crc & 0xFFU);
 
     bits.clear();
-    for (size_t i = 0; i < PREAMBLE_BITS; ++i) {
+    for (size_t i = 0; i < PROBE_PREAMBLE_BITS; ++i) {
         bits.push_back((i & 1U) == 0 ? 1 : 0);
     }
     for (int i = 15; i >= 0; --i) {
@@ -263,7 +289,7 @@ DecodeStatus try_decode_at(const std::vector<PulseRun> &runs, const std::vector<
         sync = static_cast<uint16_t>((sync << 1) | bit);
     }
 
-    // Ветка 1: короткий зонд наведения L1 (6 байт: X, Y, CRC16)
+    // Ветка 1: короткий зонд наведения L1 (125 кбит/с, 6 байт: X, Y, CRC16)
     if (sync == PROBE_SYNC_WORD) {
         constexpr size_t kProbeBits = 6 * 8;
         const float end_t = t0 + static_cast<float>(PREAMBLE_BITS + SYNC_BITS + kProbeBits - 1) * T + offset;
@@ -394,7 +420,7 @@ esp_err_t Link::begin(const Config &cfg)
 
     tx_slot_q_ = xQueueCreate(TX_SLOTS, sizeof(TxSlot));
     rx_frame_q_ = xQueueCreate(8, sizeof(Frame));
-    rx_probe_q_ = xQueueCreate(4, sizeof(Probe));
+    rx_probe_q_ = xQueueCreate(32, sizeof(Probe));
     tx_mutex_ = xSemaphoreCreateMutex();
     tx_credits_ = xSemaphoreCreateCounting(TX_SLOTS, TX_SLOTS);
 
@@ -618,22 +644,24 @@ void Link::tx_task()
 	// Пока очередь пакетов пуста — светим 0xCC блоками (~1 мс на 125 кбит/с)
         if (idle_on) {
             if (probe_pending_.load(std::memory_order_acquire)) {
-                esp_rom_delay_us(50);
-                continue;
+                esp_rom_delay_us(100);
             }
-            if (xSemaphoreTake(tx_mutex_, 0) == pdTRUE) {
-                esp_err_t err = rmt_transmit(tx_chan_, encoder_, idle_symbols_.data(),
-                                             idle_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
-                if (err == ESP_OK) {
-                    err = rmt_tx_wait_all_done(tx_chan_, -1);
+            if (xSemaphoreTake(tx_mutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
+                if (idle_carrier_.load(std::memory_order_acquire) &&
+                    !probe_pending_.load(std::memory_order_acquire)) {
+                    esp_err_t err = rmt_transmit(tx_chan_, encoder_, idle_symbols_.data(),
+                                                 idle_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
+                    if (err == ESP_OK) {
+                        err = rmt_tx_wait_all_done(tx_chan_, -1);
+                    }
+                    if (err != ESP_OK) {
+                        ESP_LOGE(TAG, "rmt idle carrier failed: %s", esp_err_to_name(err));
+                        xSemaphoreGive(tx_mutex_);
+                        vTaskDelay(pdMS_TO_TICKS(5));
+                        continue;
+                    }
                 }
                 xSemaphoreGive(tx_mutex_);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "rmt idle carrier failed: %s", esp_err_to_name(err));
-                    vTaskDelay(pdMS_TO_TICKS(5));
-                }
-            } else {
-                vTaskDelay(1);
             }
         }
     }
@@ -755,13 +783,14 @@ void Link::rx_task()
                 decode_available(true);
                 continue;
             }
-
-            // Детектор несущей 11001100: 8 периодов подряд подтверждают, что луч на фотодиоде
-            if (sym.duration0 > 0 && sym.duration1 > 0 && sym.level0 != sym.level1) {
+	
+	    // Детектор несущей 11001100: 16 чистых периодов подряд (~0.5 мс на 125 кбит/с)
+            if (sym.duration0 >= tx_bit_ticks_ && sym.duration1 >= tx_bit_ticks_ &&
+                sym.level0 != sym.level1) {
                 const uint32_t period = static_cast<uint32_t>(sym.duration0) +
                                         static_cast<uint32_t>(sym.duration1);
                 if (period >= carrier_nom - carrier_tol && period <= carrier_nom + carrier_tol) {
-                    if (++carrier_streak >= 8U) {
+                    if (++carrier_streak >= 16U) {
                         last_signal_tick_.store(static_cast<uint32_t>(xTaskGetTickCount()),
                                                 std::memory_order_relaxed);
                         signal_seen_.store(true, std::memory_order_release);
@@ -782,9 +811,9 @@ void Link::rx_task()
     }
 }
 
-esp_err_t Link::send_probe(uint16_t x, uint16_t y, TickType_t timeout)
+esp_err_t Link::send_probe(uint16_t x, uint16_t y, uint8_t repeats, TickType_t timeout)
 {
-    if (!is_initialized() || tx_mutex_ == nullptr) {
+    if (!is_initialized() || tx_mutex_ == nullptr || repeats == 0) {
         return ESP_ERR_INVALID_STATE;
     }
     probe_pending_.store(true, std::memory_order_release);
@@ -795,10 +824,13 @@ esp_err_t Link::send_probe(uint16_t x, uint16_t y, TickType_t timeout)
 
     build_probe_symbols(x, y, tx_bit_ticks_, tx_bits_, tx_symbols_);
     rmt_transmit_config_t tc = {};
-    esp_err_t err = rmt_transmit(tx_chan_, encoder_, tx_symbols_.data(),
-                                 tx_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
-    if (err == ESP_OK) {
-        err = rmt_tx_wait_all_done(tx_chan_, -1);
+    esp_err_t err = ESP_OK;
+    for (uint8_t i = 0; i < repeats && err == ESP_OK; ++i) {
+        err = rmt_transmit(tx_chan_, encoder_, tx_symbols_.data(),
+                           tx_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
+        if (err == ESP_OK) {
+            err = rmt_tx_wait_all_done(tx_chan_, -1);
+        }
     }
     probe_pending_.store(false, std::memory_order_release);
     xSemaphoreGive(tx_mutex_);

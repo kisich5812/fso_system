@@ -109,11 +109,20 @@ public:
         float scan_min_y = 0.00f;
         float scan_max_y = 1.00f;
 
-        // Двухступенчатый поиск: быстрый 20x20, при промахе — плотный 50x50
-        uint16_t coarse_grid_steps = 20;
-        uint16_t fine_grid_steps = 50;
-        uint32_t coarse_settle_us = 2500;
-        uint32_t fine_settle_us = 1500;
+        // Фаза 1: четверти окружности из (scan_min_x, scan_min_y) с непрерывной несущей 0xCC
+        float arc_dr = 0.02f;               // Шаг по радиусу (~7 см на 10 м)
+        float arc_ds = 0.02f;               // Шаг вдоль дуги
+        uint32_t arc_dwell_us = 2500;       // Выдержка на точке в Фазе 1 (мкс)
+        uint32_t carrier_lag_us = 35'000;   // Компенсация задержки LoRa CarrierFound (мкс)
+
+        // Фаза 2: быстрый локальный сектор вокруг точки срабатывания (125-кбит зонды)
+        float sector_r_back = 0.04f;        // Откат внутрь по радиусу
+        float sector_r_fwd = 0.12f;         // Запас наружу по радиусу (покрывает линзу и на 2 м)
+        float sector_half_arc = 0.08f;      // Полуширина сектора вдоль дуги
+        float fine_dr = 0.008f;             // Мелкий шаг по радиусу (~2.8 см на 10 м)
+        float fine_ds = 0.008f;             // Мелкий шаг вдоль дуги
+        uint32_t fine_settle_us = 1000;     // Успокоение + 0xCC перед пачкой зондов (мкс)
+        uint8_t probes_per_point = 3;       // 3 зонда на точку -> взвешенный центр
         uint32_t scan_reply_wait_ms = 500;
         uint32_t lora_listen_ms = 2000;
 
@@ -144,6 +153,7 @@ private:
         LockConfirm = 0x03,
         ScanDone = 0x04,
         SignalLost = 0x05,
+        CarrierFound = 0x06,
     };
 
     static void task_entry(void *arg);
@@ -152,8 +162,9 @@ private:
     void run_listen_ether();
     void run_wait_to_be_found();
     void run_scan_peer();
-    bool sweep_grid_and_wait(uint16_t steps, uint32_t settle_us, uint8_t probes_per_point,
-                             uint16_t &out_x, uint16_t &out_y);
+    bool sweep_quarter_arcs(float &hit_r, float &hit_phi, float &hit_x, float &hit_y);
+    bool sweep_local_sector_and_wait(float r0, float phi0, float x0, float y0,
+                                     uint16_t &out_x, uint16_t &out_y);
     void finish_scan_lock(float lock_x, float lock_y);
     void run_locked();
     void enter_locked();
@@ -174,6 +185,7 @@ private:
 
     int64_t locked_since_us_ = 0;
     uint16_t scan_seq_ = 0;
+    bool arc_pass_parity_ = false;
     bool self_locked_ = false;  // Наш луч наведён на фотодиод соседа
     bool peer_locked_ = false;  // Луч соседа наведён на наш фотодиод
 };
