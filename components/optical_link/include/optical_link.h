@@ -29,6 +29,7 @@ enum class Rate : uint32_t {
     Kbps80 = 80'000,
     Kbps100 = 100'000,
     Kbps125 = 125'000,
+    Kbps133 = 133'333,
 };
 
 struct RateSpec {
@@ -39,6 +40,7 @@ struct RateSpec {
 };
 
 inline constexpr RateSpec kSpeedTable[] = {
+    {Rate::Kbps133, 133'333, 7.5f,  30},
     {Rate::Kbps125, 125'000, 8.0f,  32},
     {Rate::Kbps100, 100'000, 10.0f, 40},
     {Rate::Kbps80,  80'000,  12.5f, 50},
@@ -110,13 +112,15 @@ private:
         uint8_t data[PACKET_SIZE];
     };
 
-    static bool on_rx_done(rmt_channel_handle_t chan, const rmt_rx_done_event_data_t *event, void *user);
     static void rx_task_entry(void *arg);
     static void tx_task_entry(void *arg);
 
     void rx_task();
     void tx_task();
     [[nodiscard]] esp_err_t arm_receiver();
+
+    static bool on_rx_done(rmt_channel_handle_t chan, const rmt_rx_done_event_data_t *event, void *user);
+    static bool on_tx_done(rmt_channel_handle_t chan, const rmt_tx_done_event_data_t *event, void *user);
 
     Config cfg_{};
     rmt_channel_handle_t tx_chan_ = nullptr;
@@ -141,7 +145,7 @@ private:
     std::atomic<uint32_t> rx_ring_tail_{0};
 
     std::vector<uint8_t> tx_bits_;
-    std::vector<rmt_symbol_word_t> tx_symbols_;
+    std::vector<rmt_symbol_word_t> tx_symbols_[2];
 
     std::atomic<uint32_t> frames_ok_{0};
     std::atomic<uint32_t> rx_overflows_{0};
@@ -151,6 +155,8 @@ private:
     std::atomic<uint32_t> last_signal_tick_{0};
     std::atomic<bool> signal_seen_{false};
     std::atomic<bool> probe_pending_{false};
+    std::atomic<bool> tx_data_mode_{false};
+    std::atomic<uint32_t> tx_data_done_cnt_{0};
 };
 
 }  // namespace optical

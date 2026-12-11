@@ -321,7 +321,7 @@ void MainWindow::buildUi() {
     slot_hint->setWordWrap(true);
     sidebar->addWidget(slot_hint);
     sidebar->addStretch();
-    auto* footer = label(QStringLiteral("125 кГц · RS(255, 223)\n217 байт данных в пакете"), "aside");
+    auto* footer = label(QStringLiteral("133.3 кГц · RS(255, 223)\n217 байт данных в пакете"), "aside");
     sidebar->addWidget(footer);
     root_layout->addWidget(side);
 

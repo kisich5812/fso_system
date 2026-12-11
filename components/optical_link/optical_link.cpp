@@ -75,6 +75,8 @@ const RateSpec *find_rate_spec(Rate rate)
 
 const RateSpec *match_rate_span(uint32_t span12, const Config &cfg)
 {
+    const RateSpec *best = nullptr;
+    uint32_t best_diff = UINT32_MAX;
     for (const auto &spec : kSpeedTable) {
         if (!cfg.auto_rx_rate && spec.rate != cfg.rate) {
             continue;
@@ -82,10 +84,14 @@ const RateSpec *match_rate_span(uint32_t span12, const Config &cfg)
         const uint32_t nom = spec.bit_ticks * 12U;
         const uint32_t tol = nom / 10U;
         if (span12 >= nom - tol && span12 <= nom + tol) {
-            return &spec;
+            const uint32_t diff = (span12 > nom) ? (span12 - nom) : (nom - span12);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best = &spec;
+            }
         }
     }
-    return nullptr;
+    return best;
 }
 
 // Аддитивный 15-битный LFSR-скремблер (x^15 + x^14 + 1, seed 0x4A80, самообратимый XOR).
@@ -390,6 +396,18 @@ bool IRAM_ATTR Link::on_rx_done(rmt_channel_handle_t, const rmt_rx_done_event_da
     return woken == pdTRUE;
 }
 
+bool IRAM_ATTR Link::on_tx_done(rmt_channel_handle_t, const rmt_tx_done_event_data_t *, void *user)
+{
+    auto *self = static_cast<Link *>(user);
+    if (!self->tx_data_mode_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    self->tx_data_done_cnt_.fetch_add(1, std::memory_order_release);
+    BaseType_t woken = pdFALSE;
+    xTaskNotifyFromISR(self->tx_task_handle_, 1U, eSetBits, &woken);
+    return woken == pdTRUE;
+}
+
 esp_err_t Link::begin(const Config &cfg)
 {
     ESP_RETURN_ON_FALSE(cfg.tx_gpio != GPIO_NUM_NC && cfg.rx_gpio != GPIO_NUM_NC,
@@ -401,8 +419,8 @@ esp_err_t Link::begin(const Config &cfg)
     cfg_ = cfg;
     tx_bit_ticks_ = spec->bit_ticks;
 
-    // Если разрешён автоподбор из таблицы, порог тишины считаем от самой медленной скорости (20 кбит/с)
-    const uint32_t slowest_ticks = cfg_.auto_rx_rate ? kSpeedTable[4].bit_ticks : tx_bit_ticks_;
+    constexpr size_t kSlowestIdx = sizeof(kSpeedTable) / sizeof(kSpeedTable[0]) - 1;
+    const uint32_t slowest_ticks = cfg_.auto_rx_rate ? kSpeedTable[kSlowestIdx].bit_ticks : tx_bit_ticks_;
     idle_ticks_ = std::min<uint32_t>(IDLE_BITS * slowest_ticks, MAX_IDLE_TICKS);
 
     rx_cfg_ = {};
@@ -461,7 +479,8 @@ esp_err_t Link::begin(const Config &cfg)
     }
 
     tx_bits_.reserve(PREAMBLE_BITS + SYNC_BITS + TOTAL_DATA_BITS + 1 + INTER_FRAME_GAP_BITS);
-    tx_symbols_.reserve(tx_bits_.capacity() / 2 + 1);
+    tx_symbols_[0].reserve(tx_bits_.capacity() / 2 + 1);
+    tx_symbols_[1].reserve(tx_bits_.capacity() / 2 + 1);
     idle_symbols_.assign(32, rmt_symbol_word_t{});
     for (auto &s : idle_symbols_) {
         s.level0 = 1;
@@ -480,6 +499,11 @@ esp_err_t Link::begin(const Config &cfg)
     rmt_rx_event_callbacks_t cbs = {};
     cbs.on_recv_done = on_rx_done;
     err = rmt_rx_register_event_callbacks(rx_chan_, &cbs, this);
+    if (err == ESP_OK) {
+        rmt_tx_event_callbacks_t tx_cbs = {};
+        tx_cbs.on_trans_done = on_tx_done;
+        err = rmt_tx_register_event_callbacks(tx_chan_, &tx_cbs, this);
+    }
     if (err == ESP_OK) {
         err = rmt_enable(rx_chan_);
     }
@@ -549,6 +573,8 @@ void Link::deinit()
     last_signal_tick_.store(0, std::memory_order_relaxed);
     signal_seen_.store(false, std::memory_order_relaxed);
     probe_pending_.store(false, std::memory_order_relaxed);
+    tx_data_mode_.store(false, std::memory_order_relaxed);
+    tx_data_done_cnt_.store(0, std::memory_order_relaxed);
 }
 
 bool Link::has_signal(uint32_t max_age_ms) const
@@ -580,7 +606,12 @@ esp_err_t Link::enqueue_tx(const uint8_t data[PACKET_SIZE], TickType_t timeout)
     if (xSemaphoreTake(tx_credits_, timeout) != pdTRUE) return ESP_ERR_NO_MEM;
     TxSlot slot;
     std::memcpy(slot.data, data, PACKET_SIZE);
-    if (xQueueSend(tx_slot_q_, &slot, 0) == pdTRUE) return ESP_OK;
+    if (xQueueSend(tx_slot_q_, &slot, 0) == pdTRUE) {
+        if (tx_task_handle_ != nullptr) {
+            xTaskNotify(tx_task_handle_, 2U, eSetBits);
+        }
+        return ESP_OK;
+    }
     xSemaphoreGive(tx_credits_);
     return ESP_ERR_NO_MEM;
 }
@@ -593,6 +624,9 @@ uint8_t Link::free_tx_slots() const
 void Link::set_idle_carrier(bool enable)
 {
     idle_carrier_.store(enable, std::memory_order_release);
+    if (enable && tx_task_handle_ != nullptr) {
+        xTaskNotify(tx_task_handle_, 4U, eSetBits);
+    }
 }
 
 bool Link::receive(Frame &out, TickType_t timeout)
@@ -612,43 +646,82 @@ void Link::tx_task()
 {
     TxSlot slot;
     rmt_transmit_config_t tc = {};  // loop_count = 0
+    uint8_t in_flight = 0;
+    uint8_t next_buf = 0;
+    uint32_t handled_done = 0;
+    bool holding_mutex = false;
 
     for (;;) {
-        const bool idle_on = idle_carrier_.load(std::memory_order_acquire) && !idle_symbols_.empty();
-        const TickType_t wait_ticks = idle_on ? 0 : pdMS_TO_TICKS(10);
+        // 1. Закрываем кадры, завершившиеся в аппаратном RMT
+        bool released = false;
+        if (in_flight > 0) {
+            const uint32_t done_now = tx_data_done_cnt_.load(std::memory_order_acquire);
+            while (handled_done != done_now && in_flight > 0) {
+                ++handled_done;
+                --in_flight;
+                xSemaphoreGive(tx_credits_);
+                released = true;
+            }
+        }
 
-        if (xQueueReceive(tx_slot_q_, &slot, wait_ticks) == pdTRUE) {
-            if (xSemaphoreTake(tx_mutex_, portMAX_DELAY) == pdTRUE) {
-                build_tx_symbols(slot.data, tx_bit_ticks_, tx_bits_, tx_symbols_);
-                esp_err_t err = rmt_transmit(tx_chan_, encoder_, tx_symbols_.data(),
-                                             tx_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
-                if (err == ESP_OK) {
-                    err = rmt_tx_wait_all_done(tx_chan_, -1);
+        // 2. Сразу дозагружаем конвейер RMT (до 2 кадров в полёте) до уведомления ПК
+        while (in_flight < 2 && xQueueReceive(tx_slot_q_, &slot, 0) == pdTRUE) {
+            if (!holding_mutex) {
+                if (xSemaphoreTake(tx_mutex_, portMAX_DELAY) != pdTRUE) {
+                    xSemaphoreGive(tx_credits_);
+                    released = true;
+                    break;
                 }
-                xSemaphoreGive(tx_mutex_);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "rmt_transmit failed: %s", esp_err_to_name(err));
-                }
+                holding_mutex = true;
+                handled_done = tx_data_done_cnt_.load(std::memory_order_acquire);
+                tx_data_mode_.store(true, std::memory_order_release);
             }
 
-            xSemaphoreGive(tx_credits_);
+            auto &buf = tx_symbols_[next_buf];
+            build_tx_symbols(slot.data, tx_bit_ticks_, tx_bits_, buf);
+            const esp_err_t err = rmt_transmit(tx_chan_, encoder_, buf.data(),
+                                               buf.size() * sizeof(rmt_symbol_word_t), &tc);
+            if (err == ESP_OK) {
+                ++in_flight;
+                next_buf ^= 1U;
+            } else {
+                ESP_LOGE(TAG, "rmt_transmit failed: %s", esp_err_to_name(err));
+                xSemaphoreGive(tx_credits_);
+                released = true;
+            }
+        }
 
-            // Сообщаем ПК, когда освободилось 2 слота (пора доливать) или все 4 (канал полностью пуст)
+        // 3. Когда все кадры ушли из RMT — отдаём мьютекс для 0xCC или зондов
+        if (in_flight == 0 && holding_mutex) {
+            tx_data_mode_.store(false, std::memory_order_release);
+            xSemaphoreGive(tx_mutex_);
+            holding_mutex = false;
+        }
+
+        // 4. Сообщаем ПК о свободных слотах параллельно с передачей следующего кадра
+        if (released) {
             const uint8_t free_now = free_tx_slots();
             if (free_now >= 2 && cfg_.on_tx_space != nullptr) {
                 cfg_.on_tx_space(free_now, cfg_.on_tx_space_ctx);
             }
+        }
+
+        // 5. Если в RMT есть активная передача — ждём завершения кадра или нового пакета из UART
+        if (in_flight > 0) {
+            xTaskNotifyWait(0, UINT32_MAX, nullptr, pdMS_TO_TICKS(50));
             continue;
         }
 
-	// Пока очередь пакетов пуста — светим 0xCC блоками (~1 мс на 125 кбит/с)
+        // 6. Очередь пакетов пуста: либо светим 0xCC, либо спим до события
+        const bool idle_on = idle_carrier_.load(std::memory_order_acquire) && !idle_symbols_.empty();
         if (idle_on) {
             if (probe_pending_.load(std::memory_order_acquire)) {
                 esp_rom_delay_us(100);
             }
             if (xSemaphoreTake(tx_mutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
                 if (idle_carrier_.load(std::memory_order_acquire) &&
-                    !probe_pending_.load(std::memory_order_acquire)) {
+                    !probe_pending_.load(std::memory_order_acquire) &&
+                    uxQueueMessagesWaiting(tx_slot_q_) == 0) {
                     esp_err_t err = rmt_transmit(tx_chan_, encoder_, idle_symbols_.data(),
                                                  idle_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
                     if (err == ESP_OK) {
@@ -663,6 +736,8 @@ void Link::tx_task()
                 }
                 xSemaphoreGive(tx_mutex_);
             }
+        } else {
+            xTaskNotifyWait(0, UINT32_MAX, nullptr, pdMS_TO_TICKS(10));
         }
     }
 }
@@ -827,12 +902,12 @@ esp_err_t Link::send_probe(uint16_t x, uint16_t y, uint8_t repeats, TickType_t t
         return ESP_ERR_TIMEOUT;
     }
 
-    build_probe_symbols(x, y, tx_bit_ticks_, tx_bits_, tx_symbols_);
+    build_probe_symbols(x, y, tx_bit_ticks_, tx_bits_, tx_symbols_[0]);
     rmt_transmit_config_t tc = {};
     esp_err_t err = ESP_OK;
     for (uint8_t i = 0; i < repeats && err == ESP_OK; ++i) {
-        err = rmt_transmit(tx_chan_, encoder_, tx_symbols_.data(),
-                           tx_symbols_.size() * sizeof(rmt_symbol_word_t), &tc);
+        err = rmt_transmit(tx_chan_, encoder_, tx_symbols_[0].data(),
+                           tx_symbols_[0].size() * sizeof(rmt_symbol_word_t), &tc);
         if (err == ESP_OK) {
             err = rmt_tx_wait_all_done(tx_chan_, -1);
         }

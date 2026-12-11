@@ -20,7 +20,7 @@ namespace {
 constexpr const char *TAG = "fso_main";
 
 // Настройки оптического тракта
-constexpr optical::Rate kOpticalRate = optical::Rate::Kbps125;
+constexpr optical::Rate kOpticalRate = optical::Rate::Kbps133;
 constexpr bool kRxInvert = false;       // true, если приёмник выдаёт LOW на свет
 
 // Настройки блока наведения L1
@@ -170,7 +170,7 @@ extern "C" void app_main(void)
     opt_cfg.tx_gpio = board::kTxGpio;
     opt_cfg.rx_gpio = board::kRxGpio;
     opt_cfg.rate = kOpticalRate;
-    opt_cfg.auto_rx_rate = true;
+    opt_cfg.auto_rx_rate = false;
     opt_cfg.rx_invert = kRxInvert;
     opt_cfg.on_tx_space = &on_optical_tx_space;
     opt_cfg.on_tx_space_ctx = nullptr;
