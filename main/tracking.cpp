@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cmath>
+#include <cstdlib>
 
 #include "esp_attr.h"
 #include "esp_check.h"
@@ -625,7 +626,7 @@ esp_err_t TrackerFsm::start(const Config &cfg)
     realign_req_.store(false, std::memory_order_relaxed);
     state_.store(TrackState::ListenEther, std::memory_order_relaxed);
 
-    if (xTaskCreatePinnedToCore(task_entry, "l1_tracker", 4096, this, 6, &task_, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(task_entry, "l1_tracker", 6144, this, 6, &task_, 0) != pdPASS) {
         state_.store(TrackState::Idle, std::memory_order_relaxed);
         return ESP_ERR_NO_MEM;
     }
@@ -758,15 +759,35 @@ void TrackerFsm::run_wait_to_be_found()
     cfg_.optical->reset_signal_timer();
     const uint8_t find_flags = self_locked_ ? 1U : 0U;
 
-    uint64_t sum_x = 0;
-    uint64_t sum_y = 0;
-    uint32_t hit_count = 0;
+    size_t cell_count = 0;
+    uint32_t total_probes = 0;
     bool carrier_reported = false;
 
     bool has_last_reply = false;
     uint16_t last_reply_seq = 0;
     uint16_t last_reply_x = 0;
     uint16_t last_reply_y = 0;
+
+    auto record_probe = [&](const optical::Probe &pr) {
+        ++total_probes;
+        if (cell_count > 0 && cells_[cell_count - 1].x == pr.x && cells_[cell_count - 1].y == pr.y) {
+            if (cells_[cell_count - 1].count < 255U) {
+                ++cells_[cell_count - 1].count;
+            }
+            return;
+        }
+        for (size_t i = 0; i < cell_count; ++i) {
+            if (cells_[i].x == pr.x && cells_[i].y == pr.y) {
+                if (cells_[i].count < 255U) {
+                    ++cells_[i].count;
+                }
+                return;
+            }
+        }
+        if (cell_count < kMaxCells) {
+            cells_[cell_count++] = CellHit{pr.x, pr.y, 1U};
+        }
+    };
 
     // Лёгкий разброс периода FindMe по node_id, чтобы две станции не сталкивались в эфире
     const int64_t findme_period_us = 500'000LL + static_cast<int64_t>(node_id_ & 0x7FU) * 1000LL;
@@ -780,24 +801,24 @@ void TrackerFsm::run_wait_to_be_found()
             next_findme_us = esp_timer_get_time() + findme_period_us;
         }
 
-        // Фаза 1: как только поймали устойчивую несущую 0xCC -> один сигнал CarrierFound
+        // Фаза 1: как только поймали устойчивую симметричную 0xCC -> один сигнал CarrierFound
         if (!carrier_reported && cfg_.optical->has_signal(80)) {
             ESP_LOGI(TAG, "L1: carrier 0xCC detected -> sending CarrierFound");
             carrier_reported = true;
+            cfg_.optical->flush_probes();
+            cell_count = 0;
+            total_probes = 0;
             send_lora_msg(LoraMsgType::CarrierFound, 0, 0, find_flags);
             (void)cfg_.lora->start_rx();
             next_findme_us = esp_timer_get_time() + 4'000'000LL;
-        } else if (carrier_reported && hit_count == 0 && !cfg_.optical->has_signal(600)) {
-            // Если CarrierFound потерялся в эфире и Фаза 2 не началась — снова готовы реагировать
+        } else if (carrier_reported && cell_count == 0 && !cfg_.optical->has_signal(600)) {
             carrier_reported = false;
         }
 
-        // Фаза 2: копим все 125-кбит зонды БЕЗ отсечки дублей (взвешенный центр по стабильности)
+        // Фаза 2: считаем попадания по каждой точке квадрата для выделения горячего ядра
         optical::Probe probe;
         while (cfg_.optical->receive_probe(probe, 0)) {
-            sum_x += probe.x;
-            sum_y += probe.y;
-            ++hit_count;
+            record_probe(probe);
             next_findme_us = esp_timer_get_time() + 4'000'000LL;
         }
 
@@ -816,34 +837,56 @@ void TrackerFsm::run_wait_to_be_found()
 
         if (type == LoraMsgType::ScanDone) {
             while (cfg_.optical->receive_probe(probe, 0)) {
-                sum_x += probe.x;
-                sum_y += probe.y;
-                ++hit_count;
+                record_probe(probe);
             }
             carrier_reported = false;
 
-            if (hit_count > 0) {
-                const uint16_t avg_x = static_cast<uint16_t>(sum_x / hit_count);
-                const uint16_t avg_y = static_cast<uint16_t>(sum_y / hit_count);
-                ESP_LOGI(TAG, "L1: sector #%u done -> sending weighted center (%u, %u) from %lu probes",
+            if (cell_count > 0) {
+                uint8_t max_hits = 0;
+                for (size_t i = 0; i < cell_count; ++i) {
+                    max_hits = std::max(max_hits, cells_[i].count);
+                }
+                // Отсекаем слабый ореол: усредняем только ядро (max_hits - 1 .. max_hits) с весом hits^2
+                const uint8_t min_keep = (max_hits >= 3U) ? static_cast<uint8_t>(max_hits - 1U) : max_hits;
+                uint64_t sum_x = 0;
+                uint64_t sum_y = 0;
+                uint64_t sum_w = 0;
+                size_t core_cells = 0;
+                for (size_t i = 0; i < cell_count; ++i) {
+                    if (cells_[i].count < min_keep) {
+                        continue;
+                    }
+                    const uint64_t w = static_cast<uint64_t>(cells_[i].count) *
+                                       static_cast<uint64_t>(cells_[i].count);
+                    sum_x += w * static_cast<uint64_t>(cells_[i].x);
+                    sum_y += w * static_cast<uint64_t>(cells_[i].y);
+                    sum_w += w;
+                    ++core_cells;
+                }
+
+                const uint16_t avg_x = static_cast<uint16_t>(sum_x / sum_w);
+                const uint16_t avg_y = static_cast<uint16_t>(sum_y / sum_w);
+                ESP_LOGI(TAG, "L1: square #%u done -> core (%u, %u) [core=%u/%u cells, max=%u, probes=%lu]",
                          static_cast<unsigned>(a1),
                          static_cast<unsigned>(avg_x),
                          static_cast<unsigned>(avg_y),
-                         static_cast<unsigned long>(hit_count));
+                         static_cast<unsigned>(core_cells),
+                         static_cast<unsigned>(cell_count),
+                         static_cast<unsigned>(max_hits),
+                         static_cast<unsigned long>(total_probes));
 
                 has_last_reply = true;
                 last_reply_seq = a1;
                 last_reply_x = avg_x;
                 last_reply_y = avg_y;
-                sum_x = 0;
-                sum_y = 0;
-                hit_count = 0;
+                cell_count = 0;
+                total_probes = 0;
 
                 send_lora_msg(LoraMsgType::SignalHit, avg_x, avg_y, find_flags);
                 (void)cfg_.lora->start_rx();
                 next_findme_us = esp_timer_get_time() + 1'000'000LL;
             } else if (has_last_reply && a1 == last_reply_seq) {
-                ESP_LOGI(TAG, "L1: sector #%u retry -> resending center (%u, %u)",
+                ESP_LOGI(TAG, "L1: square #%u retry -> resending center (%u, %u)",
                          static_cast<unsigned>(a1),
                          static_cast<unsigned>(last_reply_x),
                          static_cast<unsigned>(last_reply_y));
@@ -851,7 +894,7 @@ void TrackerFsm::run_wait_to_be_found()
                 (void)cfg_.lora->start_rx();
                 next_findme_us = esp_timer_get_time() + 1'000'000LL;
             } else {
-                ESP_LOGI(TAG, "L1: sector #%u done with 0 probes -> waiting next scan",
+                ESP_LOGI(TAG, "L1: square #%u done with 0 probes -> waiting next scan",
                          static_cast<unsigned>(a1));
                 cfg_.optical->reset_signal_timer();
                 next_findme_us = esp_timer_get_time() + 2'000'000LL;
@@ -893,180 +936,144 @@ void TrackerFsm::run_wait_to_be_found()
     }
 }
 
-bool TrackerFsm::sweep_quarter_arcs(float &hit_r, float &hit_phi, float &hit_x, float &hit_y)
+bool TrackerFsm::sweep_meander(float &hit_x, float &hit_y)
 {
-    constexpr float kHalfPi = 1.57079632679f;
     const float w = std::max(cfg_.scan_max_x - cfg_.scan_min_x, 0.01f);
     const float h = std::max(cfg_.scan_max_y - cfg_.scan_min_y, 0.01f);
-    const float r_max = std::hypot(w, h);
-    const float dr = std::max(cfg_.arc_dr, 0.005f);
-    const float ds = std::max(cfg_.arc_ds, 0.005f);
+    const float band_h_req = std::max(cfg_.meander_band_h, 0.01f);
+    const float dx_req = std::max(cfg_.meander_dx, 0.005f);
 
-    // Сдвигаем радиусы на полшага через проход, чтобы мелкая линза не могла попасть в зазор
-    const float r_offset = arc_pass_parity_ ? (0.5f * dr) : dr;
-    arc_pass_parity_ = !arc_pass_parity_;
+    const uint16_t n_bands = std::max<uint16_t>(1, static_cast<uint16_t>(std::ceil(h / band_h_req)));
+    const float band_h = h / static_cast<float>(n_bands);
+    uint16_t n_cols = std::max<uint16_t>(3, static_cast<uint16_t>(std::ceil(w / dx_req)) + 1);
+    if ((n_cols & 1U) == 0) {
+        ++n_cols;  // Нечётное число штрихов -> переход между полосами без скачка
+    }
+    const uint16_t stroke_pts = std::max<uint16_t>(2, cfg_.meander_stroke_pts);
 
-    ESP_LOGI(TAG, "L1: Phase 1 quarter-circles from (%.2f, %.2f), dr=%.3f, dwell=%lu us...",
-             cfg_.scan_min_x, cfg_.scan_min_y, dr, static_cast<unsigned long>(cfg_.arc_dwell_us));
+    ESP_LOGI(TAG, "L1: Phase 1 meander (%u bands x %u strokes x %u pts, dwell=%lu us)...",
+             static_cast<unsigned>(n_bands), static_cast<unsigned>(n_cols),
+             static_cast<unsigned>(stroke_pts), static_cast<unsigned long>(cfg_.meander_dwell_us));
 
-    struct HistPoint {
-        float r;
-        float phi;
-        float x;
-        float y;
-        int64_t ts_us;
-    };
-    constexpr size_t kHistSize = 32;
-    HistPoint hist[kHistSize] = {};
     size_t hist_head = 0;
     size_t hist_count = 0;
+    uint32_t col_counter = 0;
 
     (void)cfg_.lora->start_rx();
     cfg_.optical->set_idle_carrier(true);
 
-    uint16_t arc_idx = 0;
-    for (float r = r_offset; r <= r_max + 0.5f * dr; r += dr, ++arc_idx) {
-        const float r_clamped = std::min(r, r_max);
-        const float phi_min = (r_clamped > w) ? std::acos(std::clamp(w / r_clamped, 0.0f, 1.0f)) : 0.0f;
-        const float phi_max = (r_clamped > h) ? std::asin(std::clamp(h / r_clamped, 0.0f, 1.0f)) : kHalfPi;
-        if (phi_min > phi_max) {
-            continue;
-        }
+    for (uint16_t band = 0; band < n_bands; ++band) {
+        const float y_bot = cfg_.scan_min_y + band_h * static_cast<float>(band);
+        const float y_top = (band + 1 == n_bands) ? cfg_.scan_max_y : (y_bot + band_h);
+        const bool rev_x = (band & 1U) != 0;
 
-        const float arc_len = r_clamped * (phi_max - phi_min);
-        const uint16_t n_pts = std::max<uint16_t>(1, static_cast<uint16_t>(std::ceil(arc_len / ds)) + 1);
-        const bool rev = (arc_idx & 1U) != 0;
+        for (uint16_t col_i = 0; col_i < n_cols; ++col_i) {
+            const uint16_t col = rev_x ? static_cast<uint16_t>(n_cols - 1 - col_i) : col_i;
+            const float x = cfg_.scan_min_x + w * (static_cast<float>(col) / static_cast<float>(n_cols - 1));
+            const bool going_down = (col_i & 1U) != 0;
 
-        for (uint16_t i = 0; i < n_pts; ++i) {
-            if (realign_req_.load(std::memory_order_relaxed)) {
-                cfg_.optical->set_idle_carrier(false);
-                return false;
-            }
-
-            const uint16_t idx = rev ? static_cast<uint16_t>(n_pts - 1 - i) : i;
-            const float phi = (n_pts == 1)
-                                  ? (0.5f * (phi_min + phi_max))
-                                  : (phi_min + (phi_max - phi_min) * (static_cast<float>(idx) / static_cast<float>(n_pts - 1)));
-            const float x = std::clamp(cfg_.scan_min_x + r_clamped * std::cos(phi), cfg_.scan_min_x, cfg_.scan_max_x);
-            const float y = std::clamp(cfg_.scan_min_y + r_clamped * std::sin(phi), cfg_.scan_min_y, cfg_.scan_max_y);
-
-            (void)cfg_.galvo->set_position(x, y);
-            const int64_t now_us = esp_timer_get_time();
-            hist[hist_head] = HistPoint{r_clamped, phi, x, y, now_us};
-            hist_head = (hist_head + 1) % kHistSize;
-            if (hist_count < kHistSize) {
-                ++hist_count;
-            }
-
-            if (cfg_.arc_dwell_us > 0) {
-                esp_rom_delay_us(cfg_.arc_dwell_us);
-            }
-
-            LoraRxPacket pkt;
-            while (cfg_.lora->poll_rx(pkt, 0)) {
-                LoraMsgType type;
-                uint32_t peer_id = 0;
-                uint16_t a1 = 0, a2 = 0;
-                uint8_t fl = 0;
-                if (!parse_lora_msg(pkt, type, peer_id, a1, a2, fl)) {
-                    continue;
+            for (uint16_t p = 0; p < stroke_pts; ++p) {
+                if (realign_req_.load(std::memory_order_relaxed)) {
+                    cfg_.optical->set_idle_carrier(false);
+                    return false;
                 }
-                if (type == LoraMsgType::LockConfirm) {
-                    peer_locked_ = true;
-                } else if (type == LoraMsgType::CarrierFound) {
-                    // Откатываемся по истории на ~35 мс назад (время полёта LoRa)
-                    const int64_t target_ts = esp_timer_get_time() - static_cast<int64_t>(cfg_.carrier_lag_us);
-                    size_t best_idx = (hist_head + kHistSize - 1) % kHistSize;
-                    int64_t best_diff = INT64_MAX;
-                    for (size_t k = 0; k < hist_count; ++k) {
-                        const size_t pos = (hist_head + kHistSize - 1 - k) % kHistSize;
-                        const int64_t diff = std::llabs(hist[pos].ts_us - target_ts);
-                        if (diff < best_diff) {
-                            best_diff = diff;
-                            best_idx = pos;
-                        }
+
+                const uint16_t yp = going_down ? static_cast<uint16_t>(stroke_pts - 1 - p) : p;
+                const float y = y_bot + (y_top - y_bot) *
+                                (static_cast<float>(yp) / static_cast<float>(stroke_pts - 1));
+
+                (void)cfg_.galvo->set_position(x, y);
+                hist_[hist_head] = HistPoint{x, y, esp_timer_get_time()};
+                hist_head = (hist_head + 1) % kHistSize;
+                if (hist_count < kHistSize) {
+                    ++hist_count;
+                }
+
+                if (cfg_.meander_dwell_us > 0) {
+                    esp_rom_delay_us(cfg_.meander_dwell_us);
+                }
+
+                LoraRxPacket pkt;
+                while (cfg_.lora->poll_rx(pkt, 0)) {
+                    LoraMsgType type;
+                    uint32_t peer_id = 0;
+                    uint16_t a1 = 0, a2 = 0;
+                    uint8_t fl = 0;
+                    if (!parse_lora_msg(pkt, type, peer_id, a1, a2, fl)) {
+                        continue;
                     }
-                    hit_r = hist[best_idx].r;
-                    hit_phi = hist[best_idx].phi;
-                    hit_x = hist[best_idx].x;
-                    hit_y = hist[best_idx].y;
-                    ESP_LOGI(TAG, "L1: CarrierFound! rewind -> r=%.3f phi=%.2f (%.3f, %.3f)",
-                             hit_r, hit_phi, hit_x, hit_y);
-                    return true;  // Несущую 0xCC оставляем включённой для Фазы 2!
+                    if (type == LoraMsgType::LockConfirm) {
+                        peer_locked_ = true;
+                    } else if (type == LoraMsgType::CarrierFound) {
+                        const int64_t target_ts = esp_timer_get_time() - static_cast<int64_t>(cfg_.carrier_lag_us);
+                        size_t best_idx = (hist_head + kHistSize - 1) % kHistSize;
+                        int64_t best_diff = INT64_MAX;
+                        for (size_t k = 0; k < hist_count; ++k) {
+                            const size_t pos = (hist_head + kHistSize - 1 - k) % kHistSize;
+                            const int64_t diff = std::llabs(hist_[pos].ts_us - target_ts);
+                            if (diff < best_diff) {
+                                best_diff = diff;
+                                best_idx = pos;
+                            }
+                        }
+                        hit_x = hist_[best_idx].x;
+                        hit_y = hist_[best_idx].y;
+                        ESP_LOGI(TAG, "L1: CarrierFound! rewind -> (%.3f, %.3f)", hit_x, hit_y);
+                        return true;  // Несущую 0xCC оставляем включённой для Фазы 2
+                    }
                 }
             }
+
+            if ((++col_counter % 10U) == 0) {
+                vTaskDelay(1);  // Короткая уступка планировщику (раз в ~175 мс)
+            }
         }
-        vTaskDelay(1);
     }
 
     cfg_.optical->set_idle_carrier(false);
     return false;
 }
 
-bool TrackerFsm::sweep_local_sector_and_wait(float r0, float phi0, float x0, float y0,
-                                             uint16_t &out_x, uint16_t &out_y)
+bool TrackerFsm::sweep_local_square_and_wait(float x0, float y0, uint16_t &out_x, uint16_t &out_y)
 {
-    constexpr float kHalfPi = 1.57079632679f;
-    const float w = std::max(cfg_.scan_max_x - cfg_.scan_min_x, 0.01f);
-    const float h = std::max(cfg_.scan_max_y - cfg_.scan_min_y, 0.01f);
-    const float r_max = std::hypot(w, h);
-    const float dr = std::max(cfg_.fine_dr, 0.002f);
-    const float ds = std::max(cfg_.fine_ds, 0.002f);
+    const uint16_t steps = std::max<uint16_t>(cfg_.local_grid_steps, 3);
+    const float x_min = std::max(cfg_.scan_min_x, x0 - cfg_.local_half_size);
+    const float x_max = std::min(cfg_.scan_max_x, x0 + cfg_.local_half_size);
+    const float y_min = std::max(cfg_.scan_min_y, y0 - cfg_.local_half_size);
+    const float y_max = std::min(cfg_.scan_max_y, y0 + cfg_.local_half_size);
+    const float dx = (x_max - x_min) / static_cast<float>(steps - 1);
+    const float dy = (y_max - y_min) / static_cast<float>(steps - 1);
 
     if (++scan_seq_ == 0) {
         ++scan_seq_;
     }
 
-    // Короткий догрев RC-цепочки в точке отката (50 мс) перед локальным сектором
+    // Догрев RC-цепочки в точке отката (50 мс) перед локальным квадратом
     cfg_.optical->set_idle_carrier(true);
     (void)cfg_.galvo->set_position(x0, y0);
     vTaskDelay(pdMS_TO_TICKS(50));
 
-    const float r_start = std::max(dr, r0 - cfg_.sector_r_back);
-    const float r_end = std::min(r_max, r0 + cfg_.sector_r_fwd);
-    const uint16_t n_arcs = std::max<uint16_t>(1, static_cast<uint16_t>(std::ceil((r_end - r_start) / dr)) + 1);
+    ESP_LOGI(TAG, "L1: Phase 2 local square #%u: [%.3f..%.3f]x[%.3f..%.3f] (%ux%u, %u probes/pt)",
+             static_cast<unsigned>(scan_seq_), x_min, x_max, y_min, y_max,
+             static_cast<unsigned>(steps), static_cast<unsigned>(steps),
+             static_cast<unsigned>(cfg_.probes_per_point));
 
-    ESP_LOGI(TAG, "L1: Phase 2 local sector #%u: r=[%.3f..%.3f] (%u arcs), dr=%.3f, %u probes/pt",
-             static_cast<unsigned>(scan_seq_), r_start, r_end,
-             static_cast<unsigned>(n_arcs), dr, static_cast<unsigned>(cfg_.probes_per_point));
+    for (uint16_t row = 0; row < steps; ++row) {
+        const float y = y_min + dy * static_cast<float>(row);
+        const bool rev = (row & 1U) != 0;  // Змейка туда-обратно компенсирует лаг RC
 
-    for (uint16_t a = 0; a < n_arcs; ++a) {
-        const float r = (n_arcs == 1)
-                            ? r_start
-                            : (r_start + (r_end - r_start) * (static_cast<float>(a) / static_cast<float>(n_arcs - 1)));
-        const float sq_phi_min = (r > w) ? std::acos(std::clamp(w / r, 0.0f, 1.0f)) : 0.0f;
-        const float sq_phi_max = (r > h) ? std::asin(std::clamp(h / r, 0.0f, 1.0f)) : kHalfPi;
-        if (sq_phi_min > sq_phi_max) {
-            continue;
-        }
-
-        const float dphi = std::min(kHalfPi, cfg_.sector_half_arc / std::max(r, 0.05f));
-        const float phi_min = std::max(sq_phi_min, phi0 - dphi);
-        const float phi_max = std::min(sq_phi_max, phi0 + dphi);
-        if (phi_min > phi_max) {
-            continue;
-        }
-
-        const float arc_len = r * (phi_max - phi_min);
-        const uint16_t n_pts = std::max<uint16_t>(1, static_cast<uint16_t>(std::ceil(arc_len / ds)) + 1);
-        const bool rev = (a & 1U) != 0;  // Змейка туда-обратно компенсирует остаточный лаг RC
-
-        for (uint16_t i = 0; i < n_pts; ++i) {
+        for (uint16_t col_i = 0; col_i < steps; ++col_i) {
             if (realign_req_.load(std::memory_order_relaxed)) {
                 cfg_.optical->set_idle_carrier(false);
                 return false;
             }
 
-            const uint16_t idx = rev ? static_cast<uint16_t>(n_pts - 1 - i) : i;
-            const float phi = (n_pts == 1)
-                                  ? (0.5f * (phi_min + phi_max))
-                                  : (phi_min + (phi_max - phi_min) * (static_cast<float>(idx) / static_cast<float>(n_pts - 1)));
-            const float x = std::clamp(cfg_.scan_min_x + r * std::cos(phi), cfg_.scan_min_x, cfg_.scan_max_x);
-            const float y = std::clamp(cfg_.scan_min_y + r * std::sin(phi), cfg_.scan_min_y, cfg_.scan_max_y);
+            const uint16_t col = rev ? static_cast<uint16_t>(steps - 1 - col_i) : col_i;
+            const float x = x_min + dx * static_cast<float>(col);
 
             (void)cfg_.galvo->set_position(x, y);
-            if (cfg_.fine_settle_us > 0) {
-                esp_rom_delay_us(cfg_.fine_settle_us);
+            if (cfg_.local_settle_us > 0) {
+                esp_rom_delay_us(cfg_.local_settle_us);
             }
             (void)cfg_.optical->send_probe(norm_to_u16(x), norm_to_u16(y), cfg_.probes_per_point);
         }
@@ -1075,7 +1082,7 @@ bool TrackerFsm::sweep_local_sector_and_wait(float r0, float phi0, float x0, flo
 
     cfg_.optical->set_idle_carrier(false);
 
-    // Запрашиваем у приёмника взвешенный центр и ждём 500 мс (2 окна по 250 мс)
+    // Запрашиваем у приёмника центр горячего ядра (2 попытки по 250 мс)
     const uint32_t half_wait_ms = std::max<uint32_t>(cfg_.scan_reply_wait_ms / 2U, 100U);
     for (int attempt = 0; attempt < 2; ++attempt) {
         send_lora_msg(LoraMsgType::ScanDone, scan_seq_);
@@ -1116,26 +1123,26 @@ void TrackerFsm::run_scan_peer()
 {
     cfg_.optical->set_idle_carrier(false);
 
-    float hit_r = 0.0f, hit_phi = 0.0f, hit_x = 0.0f, hit_y = 0.0f;
-    if (!sweep_quarter_arcs(hit_r, hit_phi, hit_x, hit_y)) {
+    float hit_x = 0.0f, hit_y = 0.0f;
+    if (!sweep_meander(hit_x, hit_y)) {
         if (!realign_req_.load(std::memory_order_relaxed)) {
-            ESP_LOGW(TAG, "L1: Phase 1 quarter-circles missed -> repeating");
+            ESP_LOGW(TAG, "L1: Phase 1 meander missed -> repeating");
         }
         return;
     }
 
     uint16_t hx = 0;
     uint16_t hy = 0;
-    if (sweep_local_sector_and_wait(hit_r, hit_phi, hit_x, hit_y, hx, hy)) {
+    if (sweep_local_square_and_wait(hit_x, hit_y, hx, hy)) {
         const float lock_x = u16_to_norm(hx);
         const float lock_y = u16_to_norm(hy);
-        ESP_LOGI(TAG, "L1: LOCKED weighted center (%.3f, %.3f) [raw %u, %u]",
+        ESP_LOGI(TAG, "L1: LOCKED core center (%.3f, %.3f) [raw %u, %u]",
                  lock_x, lock_y, static_cast<unsigned>(hx), static_cast<unsigned>(hy));
         finish_scan_lock(lock_x, lock_y);
         return;
     }
 
-    ESP_LOGW(TAG, "L1: Phase 2 local sector got no probes -> restarting Phase 1");
+    ESP_LOGW(TAG, "L1: Phase 2 local square got no probes -> restarting Phase 1");
 }
 
 void TrackerFsm::finish_scan_lock(float lock_x, float lock_y)

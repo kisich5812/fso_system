@@ -751,8 +751,11 @@ void Link::rx_task()
     bool rearm = false;
     uint32_t handled_overflows = 0;
     uint32_t carrier_streak = 0;
-    const uint32_t carrier_nom = tx_bit_ticks_ * 4U;  // Несущая 1100: 4 бита на период
-    const uint32_t carrier_tol = carrier_nom / 5U;    // Допуск ±20%
+
+    const uint32_t carrier_nom = tx_bit_ticks_ * 4U;              // Несущая 1100: 4 бита на период
+    const uint32_t carrier_tol = carrier_nom / 5U;                // Допуск периода ±20%
+    const uint32_t carrier_half_min = (tx_bit_ticks_ * 4U) / 3U;  // >= 1.33T (отсечка узких иголок ореола)
+    const uint32_t carrier_half_max = (tx_bit_ticks_ * 8U) / 3U;  // <= 2.67T
 
     for (;;) {
         uint32_t rx_notify_bits = 0;
@@ -784,13 +787,15 @@ void Link::rx_task()
                 continue;
             }
 	
-	    // Детектор несущей 11001100: 16 чистых периодов подряд (~0.5 мс на 125 кбит/с)
-            if (sym.duration0 >= tx_bit_ticks_ && sym.duration1 >= tx_bit_ticks_ &&
-                sym.level0 != sym.level1) {
+
+	    // Детектор несущей 11001100: 24 симметричных периода подряд (~0.77 мс на 125 кбит/с)
+            if (sym.level0 != sym.level1 &&
+                sym.duration0 >= carrier_half_min && sym.duration0 <= carrier_half_max &&
+                sym.duration1 >= carrier_half_min && sym.duration1 <= carrier_half_max) {
                 const uint32_t period = static_cast<uint32_t>(sym.duration0) +
                                         static_cast<uint32_t>(sym.duration1);
                 if (period >= carrier_nom - carrier_tol && period <= carrier_nom + carrier_tol) {
-                    if (++carrier_streak >= 16U) {
+                    if (++carrier_streak >= 24U) {
                         last_signal_tick_.store(static_cast<uint32_t>(xTaskGetTickCount()),
                                                 std::memory_order_relaxed);
                         signal_seen_.store(true, std::memory_order_release);

@@ -109,20 +109,18 @@ public:
         float scan_min_y = 0.00f;
         float scan_max_y = 1.00f;
 
-        // Фаза 1: четверти окружности из (scan_min_x, scan_min_y) с непрерывной несущей 0xCC
-        float arc_dr = 0.02f;               // Шаг по радиусу (~7 см на 10 м)
-        float arc_ds = 0.02f;               // Шаг вдоль дуги
-        uint32_t arc_dwell_us = 2500;       // Выдержка на точке в Фазе 1 (мкс)
-        uint32_t carrier_lag_us = 35'000;   // Компенсация задержки LoRa CarrierFound (мкс)
+        // Фаза 1: непрерывный вертикальный меандр полосами с несущей 0xCC
+        float meander_band_h = 0.05f;       // Высота полосы (~17 см на 10 м -> 20 полос)
+        float meander_dx = 0.015f;          // Шаг между штрихами (~5.2 см на 10 м)
+        uint16_t meander_stroke_pts = 5;    // Точек в одном штрихе (~17.5 мс на штрих)
+        uint32_t meander_dwell_us = 3000;   // Выдержка на точке (мкс)
+        uint32_t carrier_lag_us = 45'000;   // Компенсация задержки LoRa CarrierFound (мкс)
 
-        // Фаза 2: быстрый локальный сектор вокруг точки срабатывания (125-кбит зонды)
-        float sector_r_back = 0.04f;        // Откат внутрь по радиусу
-        float sector_r_fwd = 0.12f;         // Запас наружу по радиусу (покрывает линзу и на 2 м)
-        float sector_half_arc = 0.08f;      // Полуширина сектора вдоль дуги
-        float fine_dr = 0.008f;             // Мелкий шаг по радиусу (~2.8 см на 10 м)
-        float fine_ds = 0.008f;             // Мелкий шаг вдоль дуги
-        uint32_t fine_settle_us = 1000;     // Успокоение + 0xCC перед пачкой зондов (мкс)
-        uint8_t probes_per_point = 3;       // 3 зонда на точку -> взвешенный центр
+        // Фаза 2: быстрый локальный квадрат вокруг точки захвата (125-кбит зонды + горячее ядро)
+        float local_half_size = 0.06f;      // Полуширина квадрата (итого 0.12 x 0.12)
+        uint16_t local_grid_steps = 15;     // Сетка 15x15 (шаг ~0.0086, ~1.2 с на весь квадрат)
+        uint32_t local_settle_us = 800;     // Успокоение + 0xCC перед пачкой зондов (мкс)
+        uint8_t probes_per_point = 5;       // 5 зондов на точку -> выделяем ядро без ореола
         uint32_t scan_reply_wait_ms = 500;
         uint32_t lora_listen_ms = 2000;
 
@@ -156,15 +154,29 @@ private:
         CarrierFound = 0x06,
     };
 
+    struct HistPoint {
+        float x;
+        float y;
+        int64_t ts_us;
+    };
+
+    struct CellHit {
+        uint16_t x;
+        uint16_t y;
+        uint8_t count;
+    };
+
+    static constexpr size_t kHistSize = 64;
+    static constexpr size_t kMaxCells = 256;
+
     static void task_entry(void *arg);
     void task_loop();
 
     void run_listen_ether();
     void run_wait_to_be_found();
     void run_scan_peer();
-    bool sweep_quarter_arcs(float &hit_r, float &hit_phi, float &hit_x, float &hit_y);
-    bool sweep_local_sector_and_wait(float r0, float phi0, float x0, float y0,
-                                     uint16_t &out_x, uint16_t &out_y);
+    bool sweep_meander(float &hit_x, float &hit_y);
+    bool sweep_local_square_and_wait(float x0, float y0, uint16_t &out_x, uint16_t &out_y);
     void finish_scan_lock(float lock_x, float lock_y);
     void run_locked();
     void enter_locked();
@@ -185,9 +197,11 @@ private:
 
     int64_t locked_since_us_ = 0;
     uint16_t scan_seq_ = 0;
-    bool arc_pass_parity_ = false;
     bool self_locked_ = false;  // Наш луч наведён на фотодиод соседа
     bool peer_locked_ = false;  // Луч соседа наведён на наш фотодиод
+
+    HistPoint hist_[kHistSize] = {};
+    CellHit cells_[kMaxCells] = {};
 };
 
 }  // namespace tracking

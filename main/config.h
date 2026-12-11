@@ -7,7 +7,7 @@
 
 namespace board {
 
-#define NEW_MODULE
+//#define NEW_MODULE
 
 // Optical link (RMT TX/RX)
 #if defined(NEW_MODULE)
