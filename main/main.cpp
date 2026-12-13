@@ -30,7 +30,8 @@ constexpr host::ActivePort kHostPort = host::ActivePort::UsbJtag;
 #else
 constexpr host::ActivePort kHostPort = host::ActivePort::Uart0;  // CH343
 #endif
-constexpr uint32_t kLoraFreqHz = 868'000'000;
+constexpr uint32_t kLoraFreqHz = 868'900'000;
+constexpr uint16_t kLoraSyncWord = 0xF454;
 
 // Статические экземпляры (не на стеке задачи)
 bus::I2cBus s_i2c;
@@ -149,6 +150,7 @@ void init_tracking_subsystem()
     lora_cfg.busy = board::kPinBusy;
     lora_cfg.dio1 = board::kPinDio1;
     lora_cfg.freq_hz = kLoraFreqHz;
+    lora_cfg.sync_word = kLoraSyncWord;
     if (s_lora.init(lora_cfg) != ESP_OK) {
         ESP_LOGW(TAG, "SX1262 LoRa init failed -> tracking disabled");
         return;

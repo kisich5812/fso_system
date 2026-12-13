@@ -41,6 +41,8 @@ constexpr uint8_t kCmdCalibrateImage = 0x98;
 constexpr uint8_t kCmdSetRegulatorMode = 0x96;
 constexpr uint8_t kCmdSetDio2RfSwitch = 0x9D;
 constexpr uint8_t kCmdSetDio3Tcxo = 0x97;
+constexpr uint8_t kCmdWriteRegister = 0x0D;
+constexpr uint16_t kRegLoraSyncWordMsb = 0x0740;
 
 // Биты IRQ SX1262
 constexpr uint16_t kIrqTxDone = 1U << 0;
@@ -295,6 +297,16 @@ esp_err_t LoraRadio::init(const Config &cfg)
     ESP_RETURN_ON_ERROR(write_cmd(kCmdSetModulationParams, mod_params, sizeof(mod_params)), TAG, "SetModParams failed");
     ESP_RETURN_ON_ERROR(set_packet_params(LoraRxPacket::kMaxLen), TAG, "SetPacketParams failed");
 
+    // 6б. Кастомное LoRa Sync Word (регистры 0x0740..0x0741)
+    const uint8_t sw_params[4] = {
+        static_cast<uint8_t>((kRegLoraSyncWordMsb >> 8) & 0xFFU),
+        static_cast<uint8_t>(kRegLoraSyncWordMsb & 0xFFU),
+        static_cast<uint8_t>((cfg_.sync_word >> 8) & 0xFFU),
+        static_cast<uint8_t>(cfg_.sync_word & 0xFFU),
+    };
+    ESP_RETURN_ON_ERROR(write_cmd(kCmdWriteRegister, sw_params, sizeof(sw_params)),
+                        TAG, "WriteSyncWord failed");
+
     // 7. Маршрутизация прерываний на DIO1
     const uint16_t mask = kIrqTxDone | kIrqRxDone | kIrqCrcErr | kIrqTimeout;
     const uint8_t irq_cfg[8] = {
@@ -306,8 +318,10 @@ esp_err_t LoraRadio::init(const Config &cfg)
     ESP_RETURN_ON_ERROR(write_cmd(kCmdSetDioIrqParams, irq_cfg, sizeof(irq_cfg)), TAG, "SetDioIrqParams failed");
     ESP_RETURN_ON_ERROR(clear_irq(kIrqAll), TAG, "ClearIrq failed");
 
-    ESP_LOGI(TAG, "SX1262 ready (freq=%u Hz, pwr=%d dBm, SF7/BW250)",
-             static_cast<unsigned>(cfg_.freq_hz), static_cast<int>(pwr));
+    ESP_LOGI(TAG, "SX1262 ready (freq=%u Hz, sw=0x%04X, pwr=%d dBm, SF7/BW250)",
+             static_cast<unsigned>(cfg_.freq_hz),
+             static_cast<unsigned>(cfg_.sync_word),
+             static_cast<int>(pwr));
     return ESP_OK;
 }
 
@@ -479,8 +493,11 @@ bool LoraRadio::poll_rx(LoraRxPacket &out, uint32_t wait_ms)
             break;
         }
 
-        // Если пакет ещё не дошёл — НЕ уходим в standby, оставляем SX1262 дослушивать эфир
-        if (xSemaphoreTake(dio1_sem_, pdMS_TO_TICKS(wait_ms)) != pdTRUE) {
+        // Если DIO1 уже в HIGH (пропущенный фронт при потоке пакетов) — сразу вычитываем IRQ.
+        // Иначе ждём прерывание, оставляя SX1262 дослушивать эфир в непрерывном RX.
+        if (gpio_get_level(cfg_.dio1) != 0) {
+            xSemaphoreTake(dio1_sem_, 0);
+        } else if (xSemaphoreTake(dio1_sem_, pdMS_TO_TICKS(wait_ms)) != pdTRUE) {
             break;
         }
 
@@ -491,6 +508,10 @@ bool LoraRadio::poll_rx(LoraRxPacket &out, uint32_t wait_ms)
         }
         (void)clear_irq(kIrqAll);
 
+        if ((irq & kIrqTimeout) != 0) {
+            rx_active_ = false;
+            break;
+        }
         if ((irq & kIrqRxDone) == 0 || (irq & kIrqCrcErr) != 0) {
             break;
         }

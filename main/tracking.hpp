@@ -37,7 +37,8 @@ public:
         gpio_num_t busy = GPIO_NUM_NC;
         gpio_num_t dio1 = GPIO_NUM_NC;
         uint32_t spi_clock_hz = 4'000'000;
-        uint32_t freq_hz = 868'000'000;  // 868 МГц (для 433 поменять на 433'000'000)
+        uint32_t freq_hz = 868'900'000;  // 868 МГц (для 433 поменять на 433'000'000)
+	uint16_t sync_word = 0xF454;     // Кастомное Sync Word SX1262 (формат 0xY4Z4)
         int8_t tx_power_dbm = 14;        // -9..+22 дБм
         bool use_dio3_tcxo = true;       // true для модулей E22 / Wio-SX1262 с TCXO
         bool use_dio2_rf_switch = true;
