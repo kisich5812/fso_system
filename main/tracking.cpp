@@ -976,8 +976,6 @@ bool TrackerFsm::sweep_meander(float &hit_x, float &hit_y)
              static_cast<unsigned>(n_bands), static_cast<unsigned>(n_cols),
              static_cast<unsigned>(stroke_pts), static_cast<unsigned long>(cfg_.meander_dwell_us));
 
-    size_t hist_head = 0;
-    size_t hist_count = 0;
     uint32_t col_counter = 0;
 
     (void)cfg_.lora->start_rx();
@@ -1004,11 +1002,6 @@ bool TrackerFsm::sweep_meander(float &hit_x, float &hit_y)
                                 (static_cast<float>(yp) / static_cast<float>(stroke_pts - 1));
 
                 (void)cfg_.galvo->set_position(x, y);
-                hist_[hist_head] = HistPoint{x, y, esp_timer_get_time()};
-                hist_head = (hist_head + 1) % kHistSize;
-                if (hist_count < kHistSize) {
-                    ++hist_count;
-                }
 
                 if (cfg_.meander_dwell_us > 0) {
                     esp_rom_delay_us(cfg_.meander_dwell_us);
@@ -1026,20 +1019,9 @@ bool TrackerFsm::sweep_meander(float &hit_x, float &hit_y)
                     if (type == LoraMsgType::LockConfirm) {
                         peer_locked_ = true;
                     } else if (type == LoraMsgType::CarrierFound) {
-                        const int64_t target_ts = esp_timer_get_time() - static_cast<int64_t>(cfg_.carrier_lag_us);
-                        size_t best_idx = (hist_head + kHistSize - 1) % kHistSize;
-                        int64_t best_diff = INT64_MAX;
-                        for (size_t k = 0; k < hist_count; ++k) {
-                            const size_t pos = (hist_head + kHistSize - 1 - k) % kHistSize;
-                            const int64_t diff = std::llabs(hist_[pos].ts_us - target_ts);
-                            if (diff < best_diff) {
-                                best_diff = diff;
-                                best_idx = pos;
-                            }
-                        }
-                        hit_x = hist_[best_idx].x;
-                        hit_y = hist_[best_idx].y;
-                        ESP_LOGI(TAG, "L1: CarrierFound! rewind -> (%.3f, %.3f)", hit_x, hit_y);
+                        hit_x = x;
+                        hit_y = y;
+                        ESP_LOGI(TAG, "L1: CarrierFound! local center -> (%.3f, %.3f)", hit_x, hit_y);
                         return true;  // Несущую 0xCC оставляем включённой для Фазы 2
                     }
                 }

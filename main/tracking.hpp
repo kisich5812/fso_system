@@ -110,18 +110,17 @@ public:
         float scan_min_y = 0.00f;
         float scan_max_y = 1.00f;
 
-        // Фаза 1: непрерывный вертикальный меандр полосами с несущей 0xCC
+	// Фаза 1: непрерывный вертикальный меандр полосами с несущей 0xCC
         float meander_band_h = 0.05f;       // Высота полосы (~17 см на 10 м -> 20 полос)
         float meander_dx = 0.015f;          // Шаг между штрихами (~5.2 см на 10 м)
         uint16_t meander_stroke_pts = 5;    // Точек в одном штрихе (~17.5 мс на штрих)
         uint32_t meander_dwell_us = 3000;   // Выдержка на точке (мкс)
-        uint32_t carrier_lag_us = 45'000;   // Компенсация задержки LoRa CarrierFound (мкс)
 
-        // Фаза 2: быстрый локальный квадрат вокруг точки захвата (125-кбит зонды + горячее ядро)
-        float local_half_size = 0.06f;      // Полуширина квадрата (итого 0.12 x 0.12)
-        uint16_t local_grid_steps = 15;     // Сетка 15x15 (шаг ~0.0086, ~1.2 с на весь квадрат)
+        // Фаза 2: локальный квадрат с центром в точке получения CarrierFound
+        float local_half_size = 0.08f;      // Полуширина квадрата (итого 0.16 x 0.16)
+        uint16_t local_grid_steps = 17;     // Сетка 17x17 (шаг 0.010, ~1.35 с на весь квадрат)
         uint32_t local_settle_us = 800;     // Успокоение + 0xCC перед пачкой зондов (мкс)
-        uint8_t probes_per_point = 5;       // 5 зондов на точку -> выделяем ядро без ореола
+	uint8_t probes_per_point = 5;       // 5 зондов на точку -> выделяем ядро без ореола
         uint32_t scan_reply_wait_ms = 500;
         uint32_t lora_listen_ms = 2000;
 
@@ -155,20 +154,13 @@ private:
         CarrierFound = 0x06,
     };
 
-    struct HistPoint {
-        float x;
-        float y;
-        int64_t ts_us;
-    };
-
     struct CellHit {
         uint16_t x;
         uint16_t y;
         uint8_t count;
     };
 
-    static constexpr size_t kHistSize = 64;
-    static constexpr size_t kMaxCells = 256;
+    static constexpr size_t kMaxCells = 289;
 
     static void task_entry(void *arg);
     void task_loop();
@@ -201,7 +193,6 @@ private:
     bool self_locked_ = false;  // Наш луч наведён на фотодиод соседа
     bool peer_locked_ = false;  // Луч соседа наведён на наш фотодиод
 
-    HistPoint hist_[kHistSize] = {};
     CellHit cells_[kMaxCells] = {};
 };
 
